@@ -62,7 +62,7 @@ Supporting requirements: `docs/mvp-specs.md`, `README.md`
 
 ---
 
-## Task 2: State path model and initialization
+## Task 2: State path model and initialization - DONE
 
 ### Goals
 - Implement deterministic host state, log, and config directory resolution.

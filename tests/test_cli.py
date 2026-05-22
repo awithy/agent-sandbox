@@ -117,8 +117,19 @@ def test_dispatches_auth_export_subcommand():
     assert dispatcher.calls == [("auth_export", "dev")]
 
 
-def test_default_handler_reports_not_implemented(capsys):
+def test_default_init_creates_documented_roots(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+
     exit_code = cli.main(["init"])
 
+    assert exit_code == 0
+    assert (tmp_path / ".config" / "agent-sandbox").is_dir()
+    assert (tmp_path / ".local" / "share" / "agent-sandbox").is_dir()
+    assert (tmp_path / ".local" / "state" / "agent-sandbox").is_dir()
+
+
+def test_default_handler_reports_not_implemented(capsys):
+    exit_code = cli.main(["start", "dev"])
+
     assert exit_code == 2
-    assert "init is not implemented yet" in capsys.readouterr().err
+    assert "start is not implemented yet" in capsys.readouterr().err

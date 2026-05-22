@@ -8,13 +8,16 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+from .state import StatePaths
+
 
 def _not_implemented(command: str) -> int:
     raise NotImplementedError(f"{command} is not implemented yet")
 
 
 def init() -> int:
-    return _not_implemented("init")
+    StatePaths.default().ensure_base_dirs()
+    return 0
 
 
 def create(name: str) -> int:
