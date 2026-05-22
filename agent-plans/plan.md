@@ -14,7 +14,7 @@ Supporting requirements: `docs/mvp-specs.md`, `README.md`
 
 ---
 
-## Task 1: Project scaffold, packaging, and CLI skeleton
+## Task 1: Project scaffold, packaging, and CLI skeleton - DONE
 
 ### Goals
 - Establish the Python package structure and executable CLI entrypoint.
