@@ -101,7 +101,7 @@ Supporting requirements: `docs/mvp-specs.md`, `README.md`
 
 ---
 
-## Task 3: Configuration loading, merge, validation, and effective config output
+## Task 3: Configuration loading, merge, validation, and effective config output - DONE
 
 ### Goals
 - Implement deterministic configuration resolution from defaults, host config, project config, selected profiles, sandbox/run config, and CLI overrides.

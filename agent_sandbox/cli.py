@@ -8,6 +8,8 @@ from collections.abc import Sequence
 from typing import Any, Protocol, TextIO
 
 from . import lifecycle, sessions
+from .config import ConfigError
+from .state import StateError
 
 
 class Dispatcher(Protocol):
@@ -230,6 +232,9 @@ def main(
     except NotImplementedError as exc:
         message = str(exc) or f"{getattr(args, 'command_name', 'command')} is not implemented"
         print(f"agent-sandbox: {message}", file=stderr)
+        return 2
+    except (ConfigError, StateError) as exc:
+        print(f"agent-sandbox: {exc}", file=stderr)
         return 2
 
 

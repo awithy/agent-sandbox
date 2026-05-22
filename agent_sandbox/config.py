@@ -2,6 +2,445 @@
 
 from __future__ import annotations
 
+import copy
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .state import DEFAULT_RETENTION_DAYS
+
 
 class ConfigError(ValueError):
     """Raised when configuration cannot be loaded or validated."""
+
+
+ConfigDict = dict[str, Any]
+
+_COLLECTION_KEYS = {"profiles", "sandboxes", "runs"}
+_DEFAULT_CONFIG: ConfigDict = {
+    "retention": {"days": DEFAULT_RETENTION_DAYS},
+    "http_allowlist": [],
+    "mounts": [],
+    "env": {},
+    "credentials": {"mode": "copy"},
+    "sessions": {"persist": True},
+    "services": [],
+    "profiles": {},
+    "sandboxes": {},
+    "runs": {},
+}
+
+
+@dataclass(frozen=True)
+class ConfigOverrides:
+    """CLI-derived configuration additions.
+
+    ``values`` is a normal configuration fragment. ``profiles`` represents
+    repeated CLI ``--profile`` flags and is appended to any profiles selected by
+    a sandbox/run definition.
+    """
+
+    values: Mapping[str, Any] = field(default_factory=dict)
+    profiles: Sequence[str] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True)
+class ResolvedConfig:
+    """Effective configuration plus source context for one sandbox/run."""
+
+    config: ConfigDict
+    project_dir: Path
+    source_config: ConfigDict
+    selected_profiles: list[str]
+
+
+def built_in_defaults() -> ConfigDict:
+    """Return a copy of the built-in default configuration."""
+
+    return copy.deepcopy(_DEFAULT_CONFIG)
+
+
+def load_yaml_config(path: str | Path | None) -> ConfigDict:
+    """Load one YAML config file.
+
+    Missing files are treated as empty config fragments. Existing files must
+    contain a YAML mapping at the document root.
+    """
+
+    if path is None:
+        return {}
+    config_path = Path(path).expanduser()
+    if not config_path.exists():
+        return {}
+    try:
+        loaded = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:  # pragma: no cover - message shape is PyYAML-specific
+        raise ConfigError(f"failed to parse YAML config {config_path}: {exc}") from exc
+    if loaded is None:
+        return {}
+    if not isinstance(loaded, dict):
+        raise ConfigError(f"config root in {config_path} must be a mapping")
+    return copy.deepcopy(loaded)
+
+
+def merge_config(base: Mapping[str, Any], override: Mapping[str, Any]) -> ConfigDict:
+    """Merge two config fragments without mutating either input.
+
+    Merge rules are deterministic and match the MVP design: scalars replace,
+    maps recursively merge, primitive lists append/de-duplicate preserving first
+    occurrence, and lists of named objects merge by ``name``.
+    """
+
+    if not isinstance(base, Mapping) or not isinstance(override, Mapping):
+        raise TypeError("merge_config expects mapping inputs")
+    result = copy.deepcopy(dict(base))
+    for key, override_value in override.items():
+        if key in result:
+            result[key] = _merge_value(result[key], override_value)
+        else:
+            result[key] = copy.deepcopy(override_value)
+    return result
+
+
+def _merge_value(base_value: Any, override_value: Any) -> Any:
+    if isinstance(base_value, Mapping) and isinstance(override_value, Mapping):
+        return merge_config(base_value, override_value)
+    if isinstance(base_value, list) and isinstance(override_value, list):
+        return _merge_list(base_value, override_value)
+    return copy.deepcopy(override_value)
+
+
+def _merge_list(base_list: list[Any], override_list: list[Any]) -> list[Any]:
+    if _is_named_object_list(base_list) or _is_named_object_list(override_list):
+        return _merge_named_object_list(base_list, override_list)
+    merged: list[Any] = []
+    for item in [*base_list, *override_list]:
+        item_copy = copy.deepcopy(item)
+        if item_copy not in merged:
+            merged.append(item_copy)
+    return merged
+
+
+def _is_named_object_list(values: list[Any]) -> bool:
+    return any(isinstance(item, Mapping) and "name" in item for item in values)
+
+
+def _merge_named_object_list(base_list: list[Any], override_list: list[Any]) -> list[Any]:
+    merged = copy.deepcopy(base_list)
+    name_to_index = {
+        item["name"]: index
+        for index, item in enumerate(merged)
+        if isinstance(item, Mapping) and isinstance(item.get("name"), str)
+    }
+    for item in override_list:
+        item_copy = copy.deepcopy(item)
+        if isinstance(item_copy, Mapping) and isinstance(item_copy.get("name"), str):
+            name = item_copy["name"]
+            if name in name_to_index and isinstance(merged[name_to_index[name]], Mapping):
+                merged[name_to_index[name]] = merge_config(merged[name_to_index[name]], item_copy)
+            else:
+                name_to_index[name] = len(merged)
+                merged.append(item_copy)
+        else:
+            merged.append(item_copy)
+    return merged
+
+
+def default_host_config_path() -> Path:
+    """Return the documented host config path for the current user."""
+
+    return Path.home() / ".config" / "agent-sandbox" / "config.yaml"
+
+
+def default_project_config_path(project_dir: str | Path | None = None) -> Path:
+    """Return the project config path under ``project_dir`` or CWD."""
+
+    return Path(project_dir or Path.cwd()) / "agent-sandbox.yaml"
+
+
+def _load_file_source_config(
+    *,
+    host_config_path: str | Path | None = None,
+    project_config_path: str | Path | None = None,
+) -> ConfigDict:
+    """Load and merge built-ins, host config, and project config."""
+
+    config = built_in_defaults()
+    host_path = default_host_config_path() if host_config_path is None else host_config_path
+    project_path = default_project_config_path() if project_config_path is None else project_config_path
+    config = merge_config(config, load_yaml_config(host_path))
+    config = merge_config(
+        config,
+        load_yaml_config(project_path),
+    )
+    return config
+
+
+def load_source_config(
+    *,
+    host_config_path: str | Path | None = None,
+    project_config_path: str | Path | None = None,
+    cli_overrides: ConfigOverrides | None = None,
+) -> ConfigDict:
+    """Load sources in documented order: built-ins, host, project, CLI."""
+
+    overrides = cli_overrides or ConfigOverrides()
+    config = _load_file_source_config(
+        host_config_path=host_config_path,
+        project_config_path=project_config_path,
+    )
+    if overrides.values:
+        config = merge_config(config, dict(overrides.values))
+    return config
+
+
+def resolve_named_sandbox_config(
+    name: str,
+    *,
+    host_config_path: str | Path | None = None,
+    project_config_path: str | Path | None = None,
+    cli_overrides: ConfigOverrides | None = None,
+) -> ResolvedConfig:
+    """Resolve effective configuration for a named sandbox."""
+
+    source = _load_file_source_config(
+        host_config_path=host_config_path,
+        project_config_path=project_config_path,
+    )
+    sandboxes = _mapping_at(source, "sandboxes")
+    sandbox_fragment = (
+        _optional_mapping(sandboxes.get(name), f"sandboxes.{name}")
+        if name in sandboxes
+        else {}
+    )
+    return _resolve_instance(
+        source,
+        instance_fragment=sandbox_fragment,
+        instance_key="sandbox",
+        identifier=name,
+        project_config_path=project_config_path,
+        cli_overrides=cli_overrides,
+    )
+
+
+def resolve_ephemeral_run_config(
+    name: str | None = None,
+    *,
+    host_config_path: str | Path | None = None,
+    project_config_path: str | Path | None = None,
+    cli_overrides: ConfigOverrides | None = None,
+) -> ResolvedConfig:
+    """Resolve effective configuration for an ephemeral run."""
+
+    source = _load_file_source_config(
+        host_config_path=host_config_path,
+        project_config_path=project_config_path,
+    )
+    runs = _mapping_at(source, "runs")
+    run_fragment = (
+        _optional_mapping(runs.get(name), f"runs.{name}")
+        if name and name in runs
+        else {}
+    )
+    return _resolve_instance(
+        source,
+        instance_fragment=run_fragment,
+        instance_key="run",
+        identifier=name,
+        project_config_path=project_config_path,
+        cli_overrides=cli_overrides,
+    )
+
+
+def _resolve_instance(
+    source: ConfigDict,
+    *,
+    instance_fragment: Mapping[str, Any],
+    instance_key: str,
+    identifier: str | None,
+    project_config_path: str | Path | None,
+    cli_overrides: ConfigOverrides | None,
+) -> ResolvedConfig:
+    overrides = cli_overrides or ConfigOverrides()
+    profiles = _selected_profiles(instance_fragment, overrides.profiles)
+    effective = _global_fragment(source)
+    profile_definitions = _mapping_at(source, "profiles")
+    for profile in profiles:
+        if profile not in profile_definitions:
+            raise ConfigError(f"profiles.{profile}: selected profile is not defined")
+        effective = merge_config(
+            effective,
+            _optional_mapping(profile_definitions[profile], f"profiles.{profile}"),
+        )
+    effective = merge_config(effective, _strip_selection_keys(instance_fragment))
+    if overrides.values:
+        effective = merge_config(effective, dict(overrides.values))
+    effective["selected_profiles"] = profiles
+    if identifier is not None:
+        effective[instance_key] = identifier
+    validate_config(effective)
+    return ResolvedConfig(
+        config=effective,
+        project_dir=_project_dir(project_config_path),
+        source_config=copy.deepcopy(source),
+        selected_profiles=profiles,
+    )
+
+
+def _global_fragment(source: Mapping[str, Any]) -> ConfigDict:
+    return {key: copy.deepcopy(value) for key, value in source.items() if key not in _COLLECTION_KEYS}
+
+
+def _strip_selection_keys(fragment: Mapping[str, Any]) -> ConfigDict:
+    return {key: copy.deepcopy(value) for key, value in fragment.items() if key != "profiles"}
+
+
+def _selected_profiles(fragment: Mapping[str, Any], cli_profiles: Sequence[str]) -> list[str]:
+    raw_profiles = fragment.get("profiles", [])
+    if raw_profiles is None:
+        raw_profiles = []
+    if not isinstance(raw_profiles, list):
+        raise ConfigError("profiles: selected profiles must be a list of strings")
+    selected: list[str] = []
+    for profile in [*raw_profiles, *cli_profiles]:
+        if not isinstance(profile, str) or not profile:
+            raise ConfigError("profiles: selected profiles must be non-empty strings")
+        if profile not in selected:
+            selected.append(profile)
+    return selected
+
+
+def _mapping_at(config: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    value = config.get(key, {})
+    return _optional_mapping(value, key)
+
+
+def _optional_mapping(value: Any, key_path: str) -> Mapping[str, Any]:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ConfigError(f"{key_path}: must be a mapping")
+    return value
+
+
+def _project_dir(project_config_path: str | Path | None) -> Path:
+    if project_config_path is None:
+        return default_project_config_path().parent.resolve()
+    return Path(project_config_path).expanduser().resolve().parent
+
+
+def validate_config(config: Mapping[str, Any]) -> None:
+    """Validate the effective config and raise actionable errors."""
+
+    retention = _optional_mapping(config.get("retention", {}), "retention")
+    days = retention.get("days", DEFAULT_RETENTION_DAYS)
+    if not isinstance(days, int) or days < 0:
+        raise ConfigError("retention.days: must be a non-negative integer")
+
+    _validate_string_list(config.get("http_allowlist", []), "http_allowlist")
+    _validate_env(config.get("env", {}))
+    _validate_credentials(config.get("credentials", {}))
+    _validate_sessions(config.get("sessions", {}))
+    _validate_mounts(config.get("mounts", []))
+    _validate_services(config.get("services", []))
+    selected = config.get("selected_profiles", [])
+    _validate_string_list(selected, "selected_profiles")
+
+
+def _validate_string_list(value: Any, key_path: str) -> None:
+    if value is None:
+        return
+    if not isinstance(value, list):
+        raise ConfigError(f"{key_path}: must be a list of strings")
+    for index, item in enumerate(value):
+        if not isinstance(item, str) or not item:
+            raise ConfigError(f"{key_path}[{index}]: must be a non-empty string")
+
+
+def _validate_env(value: Any) -> None:
+    env = _optional_mapping(value, "env")
+    for key, env_value in env.items():
+        if not isinstance(key, str) or not key:
+            raise ConfigError("env: keys must be non-empty strings")
+        if not isinstance(env_value, (str, int, float, bool)) and env_value is not None:
+            raise ConfigError(f"env.{key}: value must be scalar")
+
+
+def _validate_credentials(value: Any) -> None:
+    credentials = _optional_mapping(value, "credentials")
+    mode = credentials.get("mode", "copy")
+    if mode not in {"copy", "none"}:
+        raise ConfigError("credentials.mode: must be 'copy' or 'none'")
+
+
+def _validate_sessions(value: Any) -> None:
+    sessions = _optional_mapping(value, "sessions")
+    persist = sessions.get("persist", True)
+    if not isinstance(persist, bool):
+        raise ConfigError("sessions.persist: must be a boolean")
+
+
+def _validate_mounts(value: Any) -> None:
+    if value is None:
+        return
+    if not isinstance(value, list):
+        raise ConfigError("mounts: must be a list")
+    for index, mount in enumerate(value):
+        key = f"mounts[{index}]"
+        if not isinstance(mount, Mapping):
+            raise ConfigError(f"{key}: must be a mapping")
+        for required in ("source", "target", "mode"):
+            if required not in mount or mount[required] in (None, ""):
+                raise ConfigError(f"{key}.{required}: is required")
+        if mount["mode"] not in {"ro", "rw"}:
+            raise ConfigError(f"{key}.mode: must be 'ro' or 'rw'")
+        if "name" in mount and (not isinstance(mount["name"], str) or not mount["name"]):
+            raise ConfigError(f"{key}.name: must be a non-empty string")
+
+
+def _validate_services(value: Any) -> None:
+    if value is None:
+        return
+    if not isinstance(value, list):
+        raise ConfigError("services: must be a list")
+    for index, service in enumerate(value):
+        key = f"services[{index}]"
+        if not isinstance(service, Mapping):
+            raise ConfigError(f"{key}: must be a mapping")
+        if "name" not in service or service["name"] in (None, ""):
+            raise ConfigError(f"{key}.name: is required")
+        if "host" not in service and "target_host" not in service:
+            raise ConfigError(f"{key}.host: is required")
+        if "port" not in service and "target_port" not in service:
+            raise ConfigError(f"{key}.port: is required")
+        if "sandbox_endpoint" not in service or service["sandbox_endpoint"] in (None, ""):
+            raise ConfigError(f"{key}.sandbox_endpoint: is required")
+        if "sandbox_port" not in service and "local_port" not in service:
+            raise ConfigError(f"{key}.sandbox_port: is required")
+        if not isinstance(service["name"], str) or not service["name"]:
+            raise ConfigError(f"{key}.name: must be a non-empty string")
+        if not isinstance(service["sandbox_endpoint"], str) or not service["sandbox_endpoint"]:
+            raise ConfigError(f"{key}.sandbox_endpoint: must be a non-empty string")
+        for port_key in ("port", "target_port", "sandbox_port", "local_port"):
+            if port_key in service:
+                _validate_port(service[port_key], f"{key}.{port_key}")
+        if "enabled" in service and not isinstance(service["enabled"], bool):
+            raise ConfigError(f"{key}.enabled: must be a boolean")
+
+
+def _validate_port(value: Any, key_path: str) -> None:
+    if not isinstance(value, int) or not (1 <= value <= 65535):
+        raise ConfigError(f"{key_path}: must be an integer from 1 to 65535")
+
+
+def write_effective_config(path: str | Path, config: Mapping[str, Any]) -> None:
+    """Persist an effective configuration YAML file atomically enough for MVP."""
+
+    output = Path(path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = output.with_suffix(output.suffix + ".tmp")
+    tmp_path.write_text(yaml.safe_dump(dict(config), sort_keys=False), encoding="utf-8")
+    tmp_path.replace(output)

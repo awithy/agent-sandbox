@@ -7,8 +7,15 @@ behavior. Later tasks will replace these placeholders with real orchestration.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from pathlib import Path
 
-from .state import StatePaths
+from .config import (
+    ConfigOverrides,
+    resolve_ephemeral_run_config,
+    resolve_named_sandbox_config,
+    write_effective_config,
+)
+from .state import InstancePaths, StatePaths
 
 
 def _not_implemented(command: str) -> int:
@@ -20,9 +27,55 @@ def init() -> int:
     return 0
 
 
+def prepare_named_sandbox(
+    name: str,
+    *,
+    state_paths: StatePaths | None = None,
+    host_config_path: str | Path | None = None,
+    project_config_path: str | Path | None = None,
+    cli_overrides: ConfigOverrides | None = None,
+) -> InstancePaths:
+    """Resolve config, create state, and persist effective config for a sandbox."""
+
+    paths = state_paths or StatePaths.default()
+    resolved = resolve_named_sandbox_config(
+        name,
+        host_config_path=host_config_path,
+        project_config_path=project_config_path,
+        cli_overrides=cli_overrides,
+    )
+    retention_days = int(resolved.config.get("retention", {}).get("days", 30))
+    instance = paths.create_named_sandbox(name, retention_days=retention_days)
+    write_effective_config(instance.effective_config_path, resolved.config)
+    return instance
+
+
+def prepare_ephemeral_run(
+    name: str | None = None,
+    *,
+    state_paths: StatePaths | None = None,
+    host_config_path: str | Path | None = None,
+    project_config_path: str | Path | None = None,
+    cli_overrides: ConfigOverrides | None = None,
+) -> InstancePaths:
+    """Resolve config, create state, and persist effective config for a run."""
+
+    paths = state_paths or StatePaths.default()
+    resolved = resolve_ephemeral_run_config(
+        name,
+        host_config_path=host_config_path,
+        project_config_path=project_config_path,
+        cli_overrides=cli_overrides,
+    )
+    retention_days = int(resolved.config.get("retention", {}).get("days", 30))
+    instance = paths.create_run(retention_days=retention_days)
+    write_effective_config(instance.effective_config_path, resolved.config)
+    return instance
+
+
 def create(name: str) -> int:
-    del name
-    return _not_implemented("create")
+    prepare_named_sandbox(name)
+    return 0
 
 
 def start(name: str) -> int:
