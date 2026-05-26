@@ -30,3 +30,6 @@ include = ["agent_sandbox*"]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-ra"
+markers = [
+  "integration: opt-in tests that require a real rootless Docker daemon",
+]

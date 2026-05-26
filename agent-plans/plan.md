@@ -492,7 +492,7 @@ Supporting requirements: `docs/mvp-specs.md`, `README.md`
 
 ---
 
-## Task 13: Opt-in Docker integration tests and end-to-end smoke path
+## Task 13: Opt-in Docker integration tests and end-to-end smoke path - DONE
 
 ### Goals
 - Validate core behavior against real rootless Docker without making normal unit tests depend on Docker.
