@@ -148,7 +148,7 @@ Supporting requirements: `docs/mvp-specs.md`, `README.md`
 
 ---
 
-## Task 4: Mount resolution and filesystem safety validation
+## Task 4: Mount resolution and filesystem safety validation - DONE
 
 ### Goals
 - Convert configured mounts into safe, absolute, Docker-ready bind specifications.

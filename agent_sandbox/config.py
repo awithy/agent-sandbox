@@ -10,6 +10,7 @@ from typing import Any
 
 import yaml
 
+from .docker import DockerBindMount
 from .state import DEFAULT_RETENTION_DAYS
 
 
@@ -281,10 +282,12 @@ def _resolve_instance(
     effective["selected_profiles"] = profiles
     if identifier is not None:
         effective[instance_key] = identifier
+    project_dir = _project_dir(project_config_path)
     validate_config(effective)
+    effective["mounts"] = normalized_mount_config(effective.get("mounts", []), project_dir=project_dir)
     return ResolvedConfig(
         config=effective,
-        project_dir=_project_dir(project_config_path),
+        project_dir=project_dir,
         source_config=copy.deepcopy(source),
         selected_profiles=profiles,
     )
@@ -389,16 +392,139 @@ def _validate_mounts(value: Any) -> None:
     if not isinstance(value, list):
         raise ConfigError("mounts: must be a list")
     for index, mount in enumerate(value):
-        key = f"mounts[{index}]"
-        if not isinstance(mount, Mapping):
-            raise ConfigError(f"{key}: must be a mapping")
-        for required in ("source", "target", "mode"):
-            if required not in mount or mount[required] in (None, ""):
-                raise ConfigError(f"{key}.{required}: is required")
-        if mount["mode"] not in {"ro", "rw"}:
-            raise ConfigError(f"{key}.mode: must be 'ro' or 'rw'")
-        if "name" in mount and (not isinstance(mount["name"], str) or not mount["name"]):
-            raise ConfigError(f"{key}.name: must be a non-empty string")
+        _validate_mount_schema(mount, index)
+
+
+def _validate_mount_schema(mount: Any, index: int) -> Mapping[str, Any]:
+    key = f"mounts[{index}]"
+    if not isinstance(mount, Mapping):
+        raise ConfigError(f"{key}: must be a mapping")
+    for required in ("source", "target", "mode"):
+        if required not in mount or mount[required] in (None, ""):
+            raise ConfigError(f"{key}.{required}: is required")
+        if not isinstance(mount[required], str):
+            raise ConfigError(f"{key}.{required}: must be a string")
+    if mount["mode"] not in {"ro", "rw"}:
+        raise ConfigError(f"{key}.mode: must be 'ro' or 'rw'")
+    if not mount["target"].startswith("/"):
+        raise ConfigError(f"{key}.target: must be an absolute container path")
+    if "name" in mount and (not isinstance(mount["name"], str) or not mount["name"]):
+        raise ConfigError(f"{key}.name: must be a non-empty string")
+    if "allow_home" in mount and not isinstance(mount["allow_home"], bool):
+        raise ConfigError(f"{key}.allow_home: must be a boolean")
+    return mount
+
+
+def resolve_mounts(
+    mounts: Any,
+    *,
+    project_dir: str | Path,
+    home_dir: str | Path | None = None,
+) -> list[DockerBindMount]:
+    """Resolve and validate configured mounts into Docker-ready bind mounts.
+
+    Relative host sources are resolved against the directory containing the
+    project ``agent-sandbox.yaml``. Host paths must already exist; the resolver
+    does not create them implicitly.
+    """
+
+    if mounts is None:
+        return []
+    if not isinstance(mounts, list):
+        raise ConfigError("mounts: must be a list")
+
+    resolved: list[DockerBindMount] = []
+    project_base = Path(project_dir).expanduser().resolve()
+    home_base = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home().resolve()
+
+    for index, mount in enumerate(mounts):
+        mount_map = _validate_mount_schema(mount, index)
+        source = _resolve_mount_source(mount_map["source"], project_base, index)
+        _reject_dangerous_mount_source(source, mount_map, index, home_base)
+        resolved.append(
+            DockerBindMount(
+                source=source,
+                target=mount_map["target"],
+                read_only=mount_map["mode"] == "ro",
+            )
+        )
+    return resolved
+
+
+def normalized_mount_config(
+    mounts: Any,
+    *,
+    project_dir: str | Path,
+    home_dir: str | Path | None = None,
+) -> list[ConfigDict]:
+    """Return mount config with absolute host source paths after safety checks."""
+
+    if mounts is None:
+        return []
+    if not isinstance(mounts, list):
+        raise ConfigError("mounts: must be a list")
+
+    project_base = Path(project_dir).expanduser().resolve()
+    home_base = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home().resolve()
+    normalized: list[ConfigDict] = []
+    for index, mount in enumerate(mounts):
+        mount_map = _validate_mount_schema(mount, index)
+        source = _resolve_mount_source(mount_map["source"], project_base, index)
+        _reject_dangerous_mount_source(source, mount_map, index, home_base)
+        item = copy.deepcopy(dict(mount_map))
+        item["source"] = str(source)
+        normalized.append(item)
+    return normalized
+
+
+def _resolve_mount_source(raw_source: str, project_dir: Path, index: int) -> Path:
+    source_path = Path(raw_source).expanduser()
+    if _looks_like_docker_socket(source_path):
+        raise ConfigError(f"mounts[{index}].source: Docker socket mounts are not allowed")
+    candidate = source_path if source_path.is_absolute() else project_dir / source_path
+    try:
+        resolved = candidate.resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise ConfigError(f"mounts[{index}].source: host path does not exist: {candidate}") from exc
+    except OSError as exc:
+        raise ConfigError(f"mounts[{index}].source: cannot resolve host path {candidate}: {exc}") from exc
+    return resolved
+
+
+def _reject_dangerous_mount_source(
+    source: Path,
+    mount: Mapping[str, Any],
+    index: int,
+    home_dir: Path,
+) -> None:
+    if _looks_like_docker_socket(source):
+        raise ConfigError(f"mounts[{index}].source: Docker socket mounts are not allowed")
+
+    if source == Path(source.anchor):
+        raise ConfigError(f"mounts[{index}].source: refusing to mount filesystem root")
+
+    allow_home = mount.get("allow_home", False) is True
+    if source == home_dir and not allow_home:
+        raise ConfigError(
+            f"mounts[{index}].source: refusing to mount the host home directory; "
+            "set allow_home: true on this mount to opt in"
+        )
+    if source in home_dir.parents:
+        raise ConfigError(f"mounts[{index}].source: refusing to mount a parent of the host home directory")
+
+
+def _looks_like_docker_socket(path: Path) -> bool:
+    return path.name == "docker.sock" or str(path) == "/var/run/docker.sock"
+
+
+def docker_bind_mounts_from_config(config: Mapping[str, Any]) -> list[DockerBindMount]:
+    """Convert an already-resolved effective config into Docker bind mounts."""
+
+    mounts = config.get("mounts", [])
+    # Effective configs have absolute sources. Passing '/' as project_dir avoids
+    # dependence on the caller's current working directory while preserving
+    # safety checks and source existence validation.
+    return resolve_mounts(mounts, project_dir=Path("/"))
 
 
 def _validate_services(value: Any) -> None:
