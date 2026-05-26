@@ -1,53 +1,54 @@
 # agent-sandbox
 
-`agent-sandbox` is a local sandbox manager for running the [pi coding agent](https://github.com/earendil-works/pi) in isolated Docker-based environments.
+`agent-sandbox` is a local CLI for running the [pi coding agent](https://github.com/earendil-works/pi) in isolated Docker-based environments. It supports persistent interactive sandboxes and one-off ephemeral runs with copied pi credentials, retained session history, controlled network egress, and auditable artifacts.
 
-The goal is to make it easy to run interactive and ephemeral pi agents with:
+The MVP targets a single host user with rootless Docker. It reduces accidental host damage and unwanted access, but Docker containers are not a complete security boundary against a determined adversary.
 
-- a hardened container boundary,
-- no root execution inside the sandbox,
-- controlled network egress,
-- persistent project workspaces and pi session history,
-- copied pi credentials/configuration from the host user,
-- tmux-based interactive sessions, and
-- auditable runtime logs.
+> **Sensitive artifacts:** retained logs, command output, effective configs, and pi session files may contain prompts, secrets, or service responses. The CLI avoids intentionally writing credential contents or raw environment values to audit events, but treat `~/.local/share/agent-sandbox` and `~/.local/state/agent-sandbox` as sensitive.
 
-This repository is currently in the design/MVP planning stage.
+## Install and prepare
 
-## Goals
+```bash
+python -m pip install -e .
+agent-sandbox init
+```
 
-The MVP targets a single host user running rootless Docker. It should support both:
+Default host paths:
 
-1. **Interactive sandboxes** for attaching to a tmux session and working with pi directly.
-2. **Ephemeral/batch sandboxes** suitable for automation, such as systemd timers that run a pi task and then shut down.
+- config: `~/.config/agent-sandbox/`
+- persistent data: `~/.local/share/agent-sandbox/`
+- logs/state: `~/.local/state/agent-sandbox/`
 
-The system is intended to reduce accidental damage, isolate untrusted model-generated commands, and protect host secrets. It is not intended to be a perfect security boundary against a determined adversary.
+Build the default base image before running Docker-backed commands:
 
-Retained logs and pi session files may contain sensitive prompts, command output, or service responses. The CLI avoids intentionally writing credential contents or raw environment values to audit events, but users should treat retained artifacts as sensitive.
+```bash
+docker build -f containers/Dockerfile.base -t agent-sandbox/base:latest containers
+```
 
-## Core concepts
+## Rootless Docker assumptions
 
-### Sandbox container
+The MVP expects a working rootless Docker daemon and Docker CLI. Check common diagnostics with:
 
-Each sandbox runs pi inside a Docker container using a non-root user. The container should run with dropped capabilities and no elevated Docker permissions. The active agent should not have direct access to the host filesystem except for explicitly configured mounts.
+```bash
+docker info
+docker info --format '{{json .SecurityOptions}}'
+docker run --rm hello-world
+```
 
-### tmux session
+`agent-sandbox` does not use privileged containers, host networking/PID namespaces, broad host mounts, or Docker socket mounts. Generated main-container plans include dropped capabilities and `no-new-privileges`.
 
-Interactive use happens through tmux inside the sandbox. The host CLI attaches to the sandbox tmux session without requiring SSH for the MVP.
+## Configuration
 
-### pi state
+Configuration is YAML. Sources are merged in this order:
 
-Pi credentials are copied from the host user's pi configuration into sandbox-specific state. Pi sessions are persisted separately so conversation history can survive container restarts and be inspected later.
+1. built-in defaults and bundled profile definitions,
+2. `~/.config/agent-sandbox/config.yaml`,
+3. project `agent-sandbox.yaml`,
+4. CLI flags such as repeated `agent-sandbox run --profile PROFILE`.
 
-### Controlled network access
+Built-in optional profiles are available for `openai`, `anthropic`, `npm`, and `github`; they are only applied when explicitly selected.
 
-Sandboxes should not have direct unrestricted internet access. HTTP/HTTPS egress is routed through a per-sandbox proxy with allowlisted destinations. Non-HTTP services, such as databases, are exposed only through explicit per-sandbox service access rules.
-
-### Profiles
-
-Network allowlists, package/tooling needs, and other common settings are reusable through named profiles. Built-in optional profiles are provided for `openai`, `anthropic`, `npm`, and `github`; they are not applied unless selected by a sandbox/run config or `agent-sandbox run --profile ...`.
-
-Minimal project config example:
+Minimal project config:
 
 ```yaml
 sandboxes:
@@ -60,70 +61,111 @@ sandboxes:
         mode: rw
 
 runs:
-  audit:
-    profiles: [anthropic, npm]
+  review:
+    profiles: [anthropic]
+    mounts:
+      - name: project-readonly
+        source: .
+        target: /workspace
+        mode: ro
 ```
 
-Project-local `profiles:` entries can add or override reusable settings. Profile and sandbox/run allowlists are merged deterministically and de-duplicated while preserving first occurrence.
+See [`examples/agent-sandbox.yaml`](examples/agent-sandbox.yaml) for a fuller safe example with profiles, mounts, credentials, sessions, and service rules.
 
-## Planned CLI shape
+## Lifecycle commands
 
-The exact command syntax may change, but the MVP should support commands similar to:
+### Interactive sandbox
 
 ```bash
-agent-sandbox init
-agent-sandbox build
-agent-sandbox create NAME
-agent-sandbox start NAME
-agent-sandbox attach NAME
-agent-sandbox stop NAME
-agent-sandbox rm NAME
-agent-sandbox list
+agent-sandbox create dev
+agent-sandbox start dev
+agent-sandbox attach dev
+agent-sandbox status dev
+agent-sandbox stop dev
+```
 
-agent-sandbox run NAME --ephemeral -- pi -p "Review recent changes and write REVIEW.md"
-agent-sandbox logs NAME
-agent-sandbox sessions NAME
-agent-sandbox auth export NAME
+`create` resolves and validates config, creates state directories, copies configured pi credentials, writes `effective-config.yaml`, and renders network artifacts. `start` launches the per-sandbox Docker network, Tinyproxy sidecar, optional service sidecars, and the main tmux container. `stop` removes runtime resources while preserving credentials, sessions, logs, and metadata.
+
+Remove runtime resources:
+
+```bash
+agent-sandbox rm dev
+```
+
+Delete retained state as well only when intended:
+
+```bash
+agent-sandbox rm dev --delete-state
+```
+
+List retained named sandboxes:
+
+```bash
+agent-sandbox list
+```
+
+### Ephemeral run
+
+```bash
+agent-sandbox run review -- pi -p "Review recent changes and summarize risks"
+agent-sandbox run --profile openai -- python -c 'print("hello")'
+```
+
+The exit code from `agent-sandbox run` is the child command exit code. Runtime resources are cleaned up afterward; metadata, `effective-config.yaml`, `events.log`, `command.log`, and `exit-status.json` are retained according to policy.
+
+### Logs and sessions
+
+```bash
+agent-sandbox logs dev
+agent-sandbox sessions dev
+agent-sandbox logs 20260526T120000Z-a1b2c3
+agent-sandbox sessions 20260526T120000Z-a1b2c3
+```
+
+These commands locate retained artifacts for a sandbox name or run ID.
+
+### Credentials
+
+By default, pi credentials are copied into per-instance state from common host locations (`~/.config/pi`, `~/.pi`) when present. Configure `credentials.sources` to use explicit paths. Host credential sources are not live-mounted and are not modified by sandbox activity.
+
+Credential write-back is explicit and requires `credentials.export_destination` in the effective config:
+
+```bash
+agent-sandbox auth export dev
+```
+
+### Retention and prune
+
+Default retention is 30 days. Each sandbox/run stores its creation time and retention days in metadata so old artifacts can be pruned without reconstructing old config.
+
+```bash
+agent-sandbox prune --dry-run
 agent-sandbox prune
 ```
 
-## Configuration
+Prune is conservative: it skips malformed/missing metadata and running named sandboxes.
 
-The project is expected to use YAML configuration, likely with:
+## Mounts and network controls
 
-- project-local config: `agent-sandbox.yaml`
-- optional host-user defaults: `~/.config/agent-sandbox/config.yaml`
+Mounts must declare `source`, `target`, and `mode` (`ro` or `rw`). Relative sources resolve relative to the project `agent-sandbox.yaml`. The validator rejects missing paths, filesystem root, Docker socket mounts, and host home mounts unless explicitly opted in with `allow_home: true`.
 
-Configuration should cover:
+HTTP/HTTPS egress uses a per-sandbox/per-run Tinyproxy configuration generated from the effective `http_allowlist`. Non-HTTP services are explicit named TCP forwarding sidecars; no host networking is used.
 
-- sandbox definitions,
-- mounted paths,
-- selected profiles,
-- HTTP/HTTPS allowlists,
-- non-HTTP service access,
-- image/build requirements,
-- pi credential/session behavior,
-- audit logging, and
-- retention policy.
+## Development and tests
 
-See [`docs/mvp-specs.md`](docs/mvp-specs.md) for the full MVP requirements.
+Run unit tests without Docker:
 
-## Initial design decisions
+```bash
+pytest
+```
 
-- Use rootless Docker for the MVP.
-- Use a host CLI wrapper rather than SSH for attaching to sandboxes.
-- Use tmux inside the container.
-- Copy pi credentials into sandbox-specific state rather than live-mounting the host `~/.pi` directory.
-- Persist pi session history per sandbox/run.
-- Use a per-sandbox HTTP proxy, initially Tinyproxy, for outbound HTTP/HTTPS allowlisting.
-- Support explicit non-HTTP access rules for services such as databases.
-- Support persistent sandboxes and ephemeral runs.
-- Retain logs/session artifacts for 30 days by default.
+Run opt-in Docker integration tests on a suitable rootless Docker host:
 
-## Documentation
+```bash
+AGENT_SANDBOX_RUN_DOCKER_TESTS=1 pytest -m integration
+```
 
-- [`docs/mvp-specs.md`](docs/mvp-specs.md) — MVP requirements and product behavior.
+Useful design references:
 
-## Security posture
-
-`agent-sandbox` is designed to provide practical local isolation for model-driven development workflows. It should substantially reduce the risk of accidental damage and unwanted host access, but Docker containers are not a complete security boundary. Stronger isolation mechanisms may be considered after the MVP.
+- [`docs/mvp-design.md`](docs/mvp-design.md)
+- [`docs/mvp-specs.md`](docs/mvp-specs.md)

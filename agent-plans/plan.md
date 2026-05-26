@@ -525,7 +525,7 @@ Supporting requirements: `docs/mvp-specs.md`, `README.md`
 
 ---
 
-## Task 14: Documentation, examples, and release readiness
+## Task 14: Documentation, examples, and release readiness - DONE
 
 ### Goals
 - Provide enough user and developer documentation to install, configure, run, and troubleshoot the MVP.

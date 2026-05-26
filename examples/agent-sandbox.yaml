@@ -1,0 +1,58 @@
+# Example project configuration for agent-sandbox.
+# Copy this file to the root of a project as agent-sandbox.yaml and adjust it.
+
+# Use the bundled base image unless you publish your own hardened image.
+image: agent-sandbox/base:latest
+
+retention:
+  days: 30
+
+# Credentials are copied into per-sandbox/per-run state, never live-mounted.
+# With no explicit sources, agent-sandbox discovers common pi locations under
+# the host home. Uncomment sources if your pi config lives elsewhere.
+credentials:
+  mode: copy
+  container_path: /home/agent/.pi
+  # sources:
+  #   - path: ./.agent-sandbox/pi-credentials
+  #     target: pi
+  # export_destination: ~/.config/pi-exported-from-sandbox
+
+sessions:
+  persist: true
+  container_path: /home/agent/.pi/sessions
+
+# Optional project-local profiles. Built-ins include openai, anthropic, npm,
+# and github; select them explicitly per sandbox/run.
+profiles:
+  docs-only:
+    http_allowlist:
+      - docs.python.org
+      - pypi.org
+
+sandboxes:
+  dev:
+    profiles: [openai, github]
+    mounts:
+      - name: project
+        source: .
+        target: /workspace
+        mode: rw
+    env:
+      AGENT_SANDBOX_EXAMPLE: dev
+    services:
+      - name: local-postgres
+        enabled: false
+        host: host.docker.internal
+        port: 5432
+        sandbox_endpoint: postgres.internal
+        sandbox_port: 5432
+
+runs:
+  review:
+    profiles: [anthropic, docs-only]
+    mounts:
+      - name: project-readonly
+        source: .
+        target: /workspace
+        mode: ro

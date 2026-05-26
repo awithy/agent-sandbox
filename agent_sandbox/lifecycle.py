@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import shlex
 import shutil
+import sys
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
@@ -527,5 +528,5 @@ def auth_export(name: str) -> int:
 
 
 def prune(*, dry_run: bool = False) -> int:
-    prune_retained(dry_run=dry_run)
+    prune_retained(dry_run=dry_run, stdout=sys.stdout)
     return 0
