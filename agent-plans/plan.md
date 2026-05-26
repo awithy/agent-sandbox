@@ -270,7 +270,7 @@ Supporting requirements: `docs/mvp-specs.md`, `README.md`
 
 ---
 
-## Task 7: Audit logging and lifecycle event artifacts
+## Task 7: Audit logging and lifecycle event artifacts - DONE
 
 ### Goals
 - Provide append-only lifecycle event logs and artifact collection helpers.

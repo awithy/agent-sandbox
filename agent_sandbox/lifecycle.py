@@ -11,6 +11,7 @@ from pathlib import Path
 
 import yaml
 
+from .audit import append_event, print_log_artifacts
 from .config import (
     ConfigOverrides,
     resolve_ephemeral_run_config,
@@ -51,6 +52,7 @@ def prepare_named_sandbox(
     instance = paths.create_named_sandbox(name, retention_days=retention_days)
     write_effective_config(instance.effective_config_path, resolved.config)
     copy_credentials(resolved.config, instance, project_dir=resolved.project_dir)
+    append_event(instance, action="sandbox.create", details={"name": name})
     return instance
 
 
@@ -75,6 +77,7 @@ def prepare_ephemeral_run(
     instance = paths.create_run(retention_days=retention_days)
     write_effective_config(instance.effective_config_path, resolved.config)
     copy_credentials(resolved.config, instance, project_dir=resolved.project_dir)
+    append_event(instance, action="run.prepare", details={"name": name} if name else None)
     return instance
 
 
@@ -117,9 +120,8 @@ def run(name: str | None, *, profiles: Sequence[str], command: Sequence[str]) ->
     return _not_implemented("run")
 
 
-def logs(name_or_run: str) -> int:
-    del name_or_run
-    return _not_implemented("logs")
+def logs(name_or_run: str, *, state_paths: StatePaths | None = None) -> int:
+    return print_log_artifacts(name_or_run, state_paths=state_paths)
 
 
 def auth_export(name: str) -> int:
@@ -130,6 +132,7 @@ def auth_export(name: str) -> int:
     if not isinstance(loaded, dict):
         raise StateError(f"effective config must be a mapping: {instance.effective_config_path}")
     export_credentials(loaded, instance)
+    append_event(instance, action="auth.export", details={"name": name})
     return 0
 
 

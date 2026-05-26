@@ -23,6 +23,8 @@ The MVP targets a single host user running rootless Docker. It should support bo
 
 The system is intended to reduce accidental damage, isolate untrusted model-generated commands, and protect host secrets. It is not intended to be a perfect security boundary against a determined adversary.
 
+Retained logs and pi session files may contain sensitive prompts, command output, or service responses. The CLI avoids intentionally writing credential contents or raw environment values to audit events, but users should treat retained artifacts as sensitive.
+
 ## Core concepts
 
 ### Sandbox container
