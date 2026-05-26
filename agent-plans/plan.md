@@ -306,7 +306,7 @@ Supporting requirements: `docs/mvp-specs.md`, `README.md`
 
 ---
 
-## Task 8: Network controls: Tinyproxy and explicit TCP service rules
+## Task 8: Network controls: Tinyproxy and explicit TCP service rules - DONE
 
 ### Goals
 - Implement per-sandbox/per-run HTTP(S) proxy configuration and explicit non-HTTP service planning.

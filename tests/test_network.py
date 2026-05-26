@@ -1,0 +1,194 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import yaml
+
+from agent_sandbox.audit import list_events
+from agent_sandbox.config import resolve_named_sandbox_config
+from agent_sandbox.docker import DockerClient, network_name
+from agent_sandbox.lifecycle import prepare_named_sandbox
+from agent_sandbox.network import (
+    DEFAULT_PROXY_PORT,
+    plan_network_resources,
+    proxy_environment,
+    render_tinyproxy_config,
+    render_tinyproxy_filter,
+    service_plans_from_config,
+)
+from agent_sandbox.state import StatePaths
+
+
+def write_yaml(path: Path, data: dict) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return path
+
+
+def test_tinyproxy_rendering_contains_only_effective_allowlist_entries():
+    allowlist = ["api.example.com", "github.com"]
+
+    config = render_tinyproxy_config(allowlist, filter_path="/etc/tinyproxy/filter")
+    filter_text = render_tinyproxy_filter(allowlist)
+
+    assert f"Port {DEFAULT_PROXY_PORT}" in config
+    assert "FilterDefaultDeny Yes" in config
+    assert "Filter \"/etc/tinyproxy/filter\"" in config
+    assert "api.example.com" in config
+    assert "github.com" in config
+    assert "not-selected.example" not in config
+    assert "api.example.com" in filter_text
+    assert "github.com" in filter_text
+    assert "not-selected.example" not in filter_text
+
+
+def test_proxy_environment_points_to_per_instance_proxy_endpoint():
+    resources = plan_network_resources(
+        kind="sandbox",
+        identifier="dev",
+        config={"http_allowlist": ["api.example.com"], "services": []},
+        data_dir=Path("/tmp/state"),
+    )
+
+    env = proxy_environment(resources.proxy)
+
+    assert env == {
+        "HTTP_PROXY": "http://agent-sandbox-sandbox-dev-proxy:8888",
+        "HTTPS_PROXY": "http://agent-sandbox-sandbox-dev-proxy:8888",
+        "NO_PROXY": "localhost,127.0.0.1",
+    }
+    assert resources.proxy.network == "agent-sandbox-sandbox-dev"
+
+
+def test_non_http_service_plans_include_only_enabled_services_and_are_narrow():
+    config = {
+        "services": [
+            {
+                "name": "dev-postgres",
+                "host": "db.internal",
+                "port": 5432,
+                "sandbox_endpoint": "postgres",
+                "sandbox_port": 5432,
+                "enabled": True,
+            },
+            {
+                "name": "disabled-redis",
+                "host": "redis.internal",
+                "port": 6379,
+                "sandbox_endpoint": "redis",
+                "sandbox_port": 6379,
+                "enabled": False,
+            },
+        ]
+    }
+
+    plans = service_plans_from_config(config, kind="sandbox", identifier="dev")
+
+    assert len(plans) == 1
+    plan = plans[0]
+    assert plan.name == "dev-postgres"
+    assert plan.network == "agent-sandbox-sandbox-dev"
+    assert plan.target_host == "db.internal"
+    assert plan.target_port == 5432
+    assert plan.sandbox_endpoint == "postgres"
+    assert plan.sandbox_port == 5432
+    args = plan.container_plan().create_args()
+    assert "--network" in args
+    assert "agent-sandbox-sandbox-dev" in args
+    assert ["--network-alias", "postgres"] == args[args.index("--network-alias") : args.index("--network-alias") + 2]
+    assert "tcp-listen:5432,fork,reuseaddr" in args
+    assert "tcp-connect:db.internal:5432" in args
+    assert "redis.internal" not in " ".join(args)
+
+
+def test_each_sandbox_and_run_gets_separate_network_and_resource_names():
+    dev = plan_network_resources(kind="sandbox", identifier="dev", config={}, data_dir=Path("/tmp/dev"))
+    other = plan_network_resources(kind="sandbox", identifier="other", config={}, data_dir=Path("/tmp/other"))
+    run = plan_network_resources(
+        kind="run",
+        identifier="20260101T000000Z-abcdef",
+        config={},
+        data_dir=Path("/tmp/run"),
+    )
+
+    assert dev.network_name == network_name("sandbox", "dev")
+    assert other.network_name == network_name("sandbox", "other")
+    assert run.network_name == network_name("run", "20260101T000000Z-abcdef")
+    assert len({dev.network_name, other.network_name, run.network_name}) == 3
+    assert len({dev.proxy.container_name, other.proxy.container_name, run.proxy.container_name}) == 3
+
+
+def test_prepare_named_sandbox_writes_proxy_and_service_artifacts_and_audit_event(tmp_path: Path):
+    project = write_yaml(
+        tmp_path / "project" / "agent-sandbox.yaml",
+        {
+            "profiles": {"provider": {"http_allowlist": ["api.example.com"]}},
+            "sandboxes": {
+                "dev": {
+                    "profiles": ["provider"],
+                    "http_allowlist": ["github.com"],
+                    "services": [
+                        {
+                            "name": "dev-postgres",
+                            "host": "db.internal",
+                            "port": 5432,
+                            "sandbox_endpoint": "postgres",
+                            "sandbox_port": 5432,
+                        }
+                    ],
+                }
+            },
+        },
+    )
+
+    instance = prepare_named_sandbox(
+        "dev",
+        state_paths=StatePaths.for_home(tmp_path / "home"),
+        host_config_path=tmp_path / "missing-host.yaml",
+        project_config_path=project,
+    )
+
+    network_dir = instance.data_dir / "network"
+    assert (network_dir / "tinyproxy.conf").exists()
+    filter_text = (network_dir / "tinyproxy.filter").read_text(encoding="utf-8")
+    assert "api.example.com" in filter_text
+    assert "github.com" in filter_text
+    services = json.loads((network_dir / "services.json").read_text(encoding="utf-8"))
+    assert services[0]["name"] == "dev-postgres"
+    assert services[0]["network"] == "agent-sandbox-sandbox-dev"
+    events = list_events(instance)
+    assert any(event["action"] == "network.prepare" for event in events)
+
+
+def test_docker_network_create_and_remove_use_injected_executor():
+    calls: list[list[str]] = []
+    client = DockerClient(executor=lambda argv: calls.append(argv) or 0)
+
+    client.network_create("agent-sandbox-sandbox-dev")
+    client.network_remove("agent-sandbox-sandbox-dev")
+
+    assert calls == [
+        ["docker", "network", "create", "--driver", "bridge", "agent-sandbox-sandbox-dev"],
+        ["docker", "network", "rm", "agent-sandbox-sandbox-dev"],
+    ]
+
+
+def test_effective_allowlist_comes_from_profiles_and_sandbox_before_network_planning(tmp_path: Path):
+    project = write_yaml(
+        tmp_path / "agent-sandbox.yaml",
+        {
+            "http_allowlist": ["global.example"],
+            "profiles": {"provider": {"http_allowlist": ["api.example.com", "global.example"]}},
+            "sandboxes": {"dev": {"profiles": ["provider"], "http_allowlist": ["dev.example"]}},
+        },
+    )
+
+    resolved = resolve_named_sandbox_config(
+        "dev",
+        host_config_path=tmp_path / "missing-host.yaml",
+        project_config_path=project,
+    )
+    resources = plan_network_resources(kind="sandbox", identifier="dev", config=resolved.config, data_dir=tmp_path)
+
+    assert resources.allowlist == ["global.example", "api.example.com", "dev.example"]

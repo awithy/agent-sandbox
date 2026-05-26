@@ -65,6 +65,7 @@ class DockerRunPlan:
     command: Sequence[str] = field(default_factory=tuple)
     user: str = DEFAULT_CONTAINER_USER
     labels: Mapping[str, str] = field(default_factory=dict)
+    network_aliases: Sequence[str] = field(default_factory=tuple)
 
     def create_args(self) -> list[str]:
         """Return ``docker create`` argv for this plan."""
@@ -82,6 +83,8 @@ class DockerRunPlan:
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
         ]
+        for alias in self.network_aliases:
+            args.extend(["--network-alias", alias])
         for key, value in sorted(self.labels.items()):
             args.extend(["--label", f"{key}={value}"])
         for key, value in sorted(self.env.items()):
@@ -109,6 +112,8 @@ class DockerRunPlan:
             raise DockerError("container user must be a non-empty string")
         if self.network == "host":
             raise DockerError("host networking is not allowed")
+        for alias in self.network_aliases:
+            _validate_resource_name(alias, "network alias")
         for mount in self.mounts:
             _validate_mount(mount)
         for key, value in self.env.items():
@@ -152,15 +157,27 @@ class DockerClient:
         return self.execute(args)
 
     def network_create(self, name: str) -> Any:
-        _validate_resource_name(name, "network name")
-        return self.execute(["docker", "network", "create", "--driver", "bridge", name])
+        return self.execute(network_create_args(name))
 
     def network_remove(self, name: str) -> Any:
-        _validate_resource_name(name, "network name")
-        return self.execute(["docker", "network", "rm", name])
+        return self.execute(network_remove_args(name))
 
     def attach_tmux(self, container: str, *, session: str = DEFAULT_TMUX_SESSION) -> Any:
         return self.execute(attach_tmux_args(container, session=session))
+
+
+def network_create_args(name: str) -> list[str]:
+    """Return argv for creating a per-instance Docker bridge network."""
+
+    _validate_resource_name(name, "network name")
+    return ["docker", "network", "create", "--driver", "bridge", name]
+
+
+def network_remove_args(name: str) -> list[str]:
+    """Return argv for removing a per-instance Docker network."""
+
+    _validate_resource_name(name, "network name")
+    return ["docker", "network", "rm", name]
 
 
 def bind_mount_args(mounts: list[DockerBindMount]) -> list[str]:

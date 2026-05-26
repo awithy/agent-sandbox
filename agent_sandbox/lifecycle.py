@@ -19,6 +19,7 @@ from .config import (
     write_effective_config,
 )
 from .credentials import copy_credentials, export_credentials
+from .network import plan_network_resources, write_network_artifacts
 from .state import InstancePaths, StateError, StatePaths
 
 
@@ -52,6 +53,14 @@ def prepare_named_sandbox(
     instance = paths.create_named_sandbox(name, retention_days=retention_days)
     write_effective_config(instance.effective_config_path, resolved.config)
     copy_credentials(resolved.config, instance, project_dir=resolved.project_dir)
+    resources = plan_network_resources(
+        kind="sandbox",
+        identifier=instance.identifier,
+        config=resolved.config,
+        data_dir=instance.data_dir,
+    )
+    write_network_artifacts(resources)
+    append_event(instance, action="network.prepare", details=resources.audit_details())
     append_event(instance, action="sandbox.create", details={"name": name})
     return instance
 
@@ -77,6 +86,14 @@ def prepare_ephemeral_run(
     instance = paths.create_run(retention_days=retention_days)
     write_effective_config(instance.effective_config_path, resolved.config)
     copy_credentials(resolved.config, instance, project_dir=resolved.project_dir)
+    resources = plan_network_resources(
+        kind="run",
+        identifier=instance.identifier,
+        config=resolved.config,
+        data_dir=instance.data_dir,
+    )
+    write_network_artifacts(resources)
+    append_event(instance, action="network.prepare", details=resources.audit_details())
     append_event(instance, action="run.prepare", details={"name": name} if name else None)
     return instance
 

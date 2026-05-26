@@ -1,0 +1,21 @@
+User tinyproxy
+Group tinyproxy
+Port {port}
+Listen {listen}
+Timeout 600
+LogLevel Info
+PidFile "/tmp/tinyproxy.pid"
+
+# Client ACL. The sidecar is attached only to the owning sandbox/run network.
+Allow 0.0.0.0/0
+
+# HTTP and HTTPS destinations are enforced by the generated filter file.
+ConnectPort 443
+ConnectPort 80
+Filter "{filter_path}"
+FilterURLs On
+FilterExtended On
+FilterDefaultDeny Yes
+
+# Effective HTTP/HTTPS allowlist (rules are rendered in the filter file):
+{allowlist_comments}
