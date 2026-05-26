@@ -185,7 +185,7 @@ Supporting requirements: `docs/mvp-specs.md`, `README.md`
 
 ---
 
-## Task 5: Base image assets and Docker command planner
+## Task 5: Base image assets and Docker command planner - DONE
 
 ### Goals
 - Add base container assets and a Docker planner that generates hardened Docker commands.

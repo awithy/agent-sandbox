@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import subprocess
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Literal
+
+from .state import StateError, validate_identifier
 
 
 class DockerError(RuntimeError):
     """Raised for Docker planning or execution failures."""
+
+
+InstanceKind = Literal["sandbox", "run"]
+Executor = Callable[[list[str]], Any]
+DEFAULT_CONTAINER_USER = "1000:1000"
+DEFAULT_TMUX_SESSION = "agent-sandbox"
+_RESOURCE_PREFIX = "agent-sandbox"
 
 
 @dataclass(frozen=True)
@@ -36,6 +48,121 @@ class DockerBindMount:
         return ["--mount", self.to_mount_flag()]
 
 
+@dataclass(frozen=True)
+class DockerRunPlan:
+    """A hardened, Docker-CLI-ready main container plan.
+
+    This class performs only command planning and validation. It does not call
+    Docker, which keeps hardening behavior unit-testable on hosts without a
+    Docker daemon.
+    """
+
+    name: str
+    image: str
+    network: str
+    mounts: Sequence[DockerBindMount] = field(default_factory=tuple)
+    env: Mapping[str, str] = field(default_factory=dict)
+    command: Sequence[str] = field(default_factory=tuple)
+    user: str = DEFAULT_CONTAINER_USER
+    labels: Mapping[str, str] = field(default_factory=dict)
+
+    def create_args(self) -> list[str]:
+        """Return ``docker create`` argv for this plan."""
+
+        self._validate()
+        args = [
+            "docker",
+            "create",
+            "--name",
+            self.name,
+            "--network",
+            self.network,
+            "--user",
+            self.user,
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+        ]
+        for key, value in sorted(self.labels.items()):
+            args.extend(["--label", f"{key}={value}"])
+        for key, value in sorted(self.env.items()):
+            args.extend(["--env", f"{key}={value}"])
+        args.extend(bind_mount_args(list(self.mounts)))
+        args.append(self.image)
+        args.extend(str(part) for part in self.command)
+        return args
+
+    def run_args(self, *, remove: bool = False) -> list[str]:
+        """Return ``docker run`` argv with the same hardened options."""
+
+        args = self.create_args()
+        args[1] = "run"
+        if remove:
+            args.insert(2, "--rm")
+        return args
+
+    def _validate(self) -> None:
+        _validate_resource_name(self.name, "container name")
+        _validate_resource_name(self.network, "network name")
+        if not self.image or not isinstance(self.image, str):
+            raise DockerError("image must be a non-empty string")
+        if not self.user or not isinstance(self.user, str):
+            raise DockerError("container user must be a non-empty string")
+        if self.network == "host":
+            raise DockerError("host networking is not allowed")
+        for mount in self.mounts:
+            _validate_mount(mount)
+        for key, value in self.env.items():
+            if not isinstance(key, str) or not key:
+                raise DockerError("environment variable names must be non-empty strings")
+            if not isinstance(value, str):
+                raise DockerError(f"environment variable {key} must have a string value")
+
+
+class DockerClient:
+    """Small Docker CLI wrapper with injectable execution for tests."""
+
+    def __init__(self, *, executor: Executor | None = None) -> None:
+        self._executor = executor or _default_executor
+
+    def execute(self, args: Sequence[str]) -> Any:
+        """Execute Docker argv through the configured executor."""
+
+        return self._executor([str(arg) for arg in args])
+
+    def create_container(self, plan: DockerRunPlan) -> Any:
+        return self.execute(plan.create_args())
+
+    def run_container(self, plan: DockerRunPlan, *, remove: bool = False) -> Any:
+        return self.execute(plan.run_args(remove=remove))
+
+    def start_container(self, name: str) -> Any:
+        _validate_resource_name(name, "container name")
+        return self.execute(["docker", "start", name])
+
+    def stop_container(self, name: str) -> Any:
+        _validate_resource_name(name, "container name")
+        return self.execute(["docker", "stop", name])
+
+    def remove_container(self, name: str, *, force: bool = False) -> Any:
+        _validate_resource_name(name, "container name")
+        args = ["docker", "rm"]
+        if force:
+            args.append("--force")
+        args.append(name)
+        return self.execute(args)
+
+    def network_create(self, name: str) -> Any:
+        _validate_resource_name(name, "network name")
+        return self.execute(["docker", "network", "create", "--driver", "bridge", name])
+
+    def network_remove(self, name: str) -> Any:
+        _validate_resource_name(name, "network name")
+        return self.execute(["docker", "network", "rm", name])
+
+    def attach_tmux(self, container: str, *, session: str = DEFAULT_TMUX_SESSION) -> Any:
+        return self.execute(attach_tmux_args(container, session=session))
+
+
 def bind_mount_args(mounts: list[DockerBindMount]) -> list[str]:
     """Flatten Docker bind mounts into CLI arguments."""
 
@@ -43,3 +170,96 @@ def bind_mount_args(mounts: list[DockerBindMount]) -> list[str]:
     for mount in mounts:
         args.extend(mount.as_docker_args())
     return args
+
+
+def create_container_plan(
+    *,
+    kind: InstanceKind,
+    identifier: str,
+    image: str = "agent-sandbox/base:latest",
+    mounts: Sequence[DockerBindMount] = (),
+    env: Mapping[str, str] | None = None,
+    command: Sequence[str] = (),
+    user: str = DEFAULT_CONTAINER_USER,
+) -> DockerRunPlan:
+    """Create a hardened main-container plan for a sandbox or run."""
+
+    return DockerRunPlan(
+        name=container_name(kind, identifier),
+        image=image,
+        network=network_name(kind, identifier),
+        mounts=tuple(mounts),
+        env=dict(env or {}),
+        command=tuple(command),
+        user=user,
+        labels={
+            "org.agent-sandbox.kind": kind,
+            "org.agent-sandbox.id": identifier,
+            "org.agent-sandbox.role": "main",
+        },
+    )
+
+
+def resource_base_name(kind: InstanceKind, identifier: str) -> str:
+    """Return the common Docker resource name prefix for an instance."""
+
+    _validate_kind(kind)
+    try:
+        safe_identifier = validate_identifier(identifier, field=f"{kind} identifier")
+    except StateError as exc:
+        raise DockerError(str(exc)) from exc
+    return f"{_RESOURCE_PREFIX}-{kind}-{safe_identifier}"
+
+
+def network_name(kind: InstanceKind, identifier: str) -> str:
+    """Return the per-sandbox/per-run Docker network name."""
+
+    return resource_base_name(kind, identifier)
+
+
+def container_name(kind: InstanceKind, identifier: str, *, role: str = "main") -> str:
+    """Return a Docker container name for an instance resource."""
+
+    try:
+        safe_role = validate_identifier(role, field="container role")
+    except StateError as exc:
+        raise DockerError(str(exc)) from exc
+    return f"{resource_base_name(kind, identifier)}-{safe_role}"
+
+
+def attach_tmux_args(container: str, *, session: str = DEFAULT_TMUX_SESSION) -> list[str]:
+    """Return argv for attaching to a tmux session inside a container."""
+
+    _validate_resource_name(container, "container name")
+    if not session or not isinstance(session, str):
+        raise DockerError("tmux session must be a non-empty string")
+    return ["docker", "exec", "-it", container, "tmux", "attach", "-t", session]
+
+
+def _default_executor(args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(args, text=True, check=False)
+
+
+def _validate_kind(kind: str) -> None:
+    if kind not in {"sandbox", "run"}:
+        raise DockerError(f"invalid instance kind: {kind}")
+
+
+def _validate_resource_name(name: str, field: str) -> None:
+    if not isinstance(name, str) or not name:
+        raise DockerError(f"{field} must be a non-empty string")
+    # Docker names are more permissive than state identifiers because they also
+    # include the agent-sandbox prefix and role suffix. Keep this deliberately
+    # narrow so planned names cannot smuggle CLI flag-like values.
+    allowed = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
+    if any(ch not in allowed for ch in name) or name.startswith("-"):
+        raise DockerError(f"invalid {field}: {name!r}")
+
+
+def _validate_mount(mount: DockerBindMount) -> None:
+    source = Path(mount.source)
+    target = mount.target
+    if source.name == "docker.sock" or str(source) == "/var/run/docker.sock" or target == "/var/run/docker.sock":
+        raise DockerError("Docker socket mounts are not allowed")
+    if not target.startswith("/"):
+        raise DockerError(f"mount target must be absolute: {target}")
