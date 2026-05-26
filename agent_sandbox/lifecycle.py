@@ -7,6 +7,7 @@ behavior. Later tasks will replace these placeholders with real orchestration.
 from __future__ import annotations
 
 import json
+import shlex
 import shutil
 from collections.abc import Sequence
 from pathlib import Path
@@ -14,7 +15,7 @@ from typing import Any, TextIO
 
 import yaml
 
-from .audit import append_event, print_log_artifacts
+from .audit import append_event, artifact_path, print_log_artifacts, write_command_log, write_exit_status
 from .config import (
     ConfigOverrides,
     docker_bind_mounts_from_config,
@@ -122,7 +123,7 @@ def _main_container_command() -> list[str]:
     return ["tmux", "new-session", "-A", "-s", DEFAULT_TMUX_SESSION]
 
 
-def _main_container_plan(instance: InstancePaths, config: dict[str, Any]):
+def _container_plan(instance: InstancePaths, config: dict[str, Any], command: Sequence[str]):
     resources = plan_network_resources(
         kind=instance.kind,
         identifier=instance.identifier,
@@ -139,8 +140,16 @@ def _main_container_plan(instance: InstancePaths, config: dict[str, Any]):
         image=select_image(config),
         mounts=mounts,
         env=env,
-        command=_main_container_command(),
+        command=command,
     )
+
+
+def _main_container_plan(instance: InstancePaths, config: dict[str, Any]):
+    return _container_plan(instance, config, _main_container_command())
+
+
+def _ephemeral_container_plan(instance: InstancePaths, config: dict[str, Any], command: Sequence[str]):
+    return _container_plan(instance, config, command)
 
 
 def start_named_sandbox(
@@ -331,9 +340,89 @@ def status(name: str) -> int:
     return status_named_sandbox(name)
 
 
+def run_ephemeral(
+    name: str | None,
+    *,
+    profiles: Sequence[str],
+    command: Sequence[str],
+    state_paths: StatePaths | None = None,
+    docker_client: DockerClient | None = None,
+    host_config_path: str | Path | None = None,
+    project_config_path: str | Path | None = None,
+) -> int:
+    """Run one isolated ephemeral command and retain its artifacts."""
+
+    command_parts = [str(part) for part in command]
+    if not command_parts:
+        raise StateError("run command is required after --")
+
+    paths = state_paths or StatePaths.default()
+    client = docker_client or DockerClient()
+    instance: InstancePaths | None = None
+    resources = None
+    main_container: str | None = None
+    exit_code: int | None = None
+    command_started = False
+    cleanup_errors: list[str] = []
+
+    try:
+        instance = prepare_ephemeral_run(
+            name,
+            state_paths=paths,
+            host_config_path=host_config_path,
+            project_config_path=project_config_path,
+            cli_overrides=ConfigOverrides(profiles=tuple(profiles)),
+        )
+        config = _load_effective_config(instance)
+        resources = plan_network_resources(
+            kind="run",
+            identifier=instance.identifier,
+            config=config,
+            data_dir=instance.data_dir,
+        )
+        plan = _ephemeral_container_plan(instance, config, command_parts)
+        main_container = plan.name
+        write_command_log(instance, f"$ {shlex.join(command_parts)}\n", append=False)
+        append_event(instance, action="run.start", status="starting", details={"name": name, "container": main_container})
+        start_network_resources(resources, docker_client=client)
+        command_started = True
+        append_event(instance, action="run.command", status="starting", details={"container": main_container, "argc": len(command_parts)})
+        exit_code = int(client.run_container_with_logging(plan, log_path=artifact_path(instance, "command")))
+        append_event(
+            instance,
+            action="run.command",
+            status="ok" if exit_code == 0 else "failed",
+            details={"container": main_container, "exit_code": exit_code},
+        )
+        return exit_code
+    except Exception as exc:
+        if instance is not None:
+            append_event(instance, action="run.command" if command_started else "run.start", status="failed", details={"error_type": type(exc).__name__})
+        raise
+    finally:
+        if instance is not None:
+            if exit_code is not None:
+                write_exit_status(instance, exit_code)
+            if main_container is not None:
+                try:
+                    client.remove_container(main_container, force=True)
+                except Exception as exc:  # pragma: no cover - defensive cleanup path
+                    cleanup_errors.append(f"main container: {exc}")
+            if resources is not None:
+                try:
+                    stop_network_resources(resources, docker_client=client)
+                except Exception as exc:  # pragma: no cover - defensive cleanup path
+                    cleanup_errors.append(f"network resources: {exc}")
+            append_event(
+                instance,
+                action="run.cleanup",
+                status="ok" if not cleanup_errors else "failed",
+                details={"errors": cleanup_errors} if cleanup_errors else {"runtime_resources_removed": True},
+            )
+
+
 def run(name: str | None, *, profiles: Sequence[str], command: Sequence[str]) -> int:
-    del name, profiles, command
-    return _not_implemented("run")
+    return run_ephemeral(name, profiles=profiles, command=command)
 
 
 def logs(name_or_run: str, *, state_paths: StatePaths | None = None) -> int:

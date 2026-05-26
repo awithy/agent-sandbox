@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -127,6 +128,7 @@ class DockerClient:
     """Small Docker CLI wrapper with injectable execution for tests."""
 
     def __init__(self, *, executor: Executor | None = None) -> None:
+        self._uses_default_executor = executor is None
         self._executor = executor or _default_executor
 
     def execute(self, args: Sequence[str]) -> Any:
@@ -139,6 +141,25 @@ class DockerClient:
 
     def run_container(self, plan: DockerRunPlan, *, remove: bool = False) -> Any:
         return self.execute(plan.run_args(remove=remove))
+
+    def run_container_with_logging(self, plan: DockerRunPlan, *, log_path: str | Path) -> int:
+        """Run a container, teeing combined stdout/stderr to console and command.log."""
+
+        args = plan.run_args(remove=False)
+        output_path = Path(log_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        if self._uses_default_executor:
+            return _run_args_streaming(args, output_path)
+
+        result = self.execute(args)
+        with output_path.open("a", encoding="utf-8") as handle:
+            for stream_name in ("stdout", "stderr"):
+                content = getattr(result, stream_name, "")
+                if isinstance(content, bytes):
+                    content = content.decode(errors="replace")
+                if isinstance(content, str) and content:
+                    handle.write(content)
+        return _result_exit_code(result)
 
     def start_container(self, name: str) -> Any:
         _validate_resource_name(name, "container name")
@@ -280,6 +301,27 @@ def _default_executor(args: list[str]) -> subprocess.CompletedProcess[str]:
         raise DockerError(f"failed to execute Docker CLI: {exc}") from exc
 
 
+def _run_args_streaming(args: list[str], log_path: Path) -> int:
+    try:
+        with subprocess.Popen(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        ) as process:
+            with log_path.open("a", encoding="utf-8") as handle:
+                if process.stdout is not None:
+                    for chunk in process.stdout:
+                        sys.stdout.write(chunk)
+                        sys.stdout.flush()
+                        handle.write(chunk)
+                        handle.flush()
+            return int(process.wait())
+    except OSError as exc:  # pragma: no cover - depends on host Docker installation
+        raise DockerError(f"failed to execute Docker CLI: {exc}") from exc
+
+
 def _result_success(result: Any) -> bool:
     if isinstance(result, bool):
         return result
@@ -294,6 +336,17 @@ def _result_success(result: Any) -> bool:
 def _result_stdout(result: Any) -> str:
     stdout = getattr(result, "stdout", "")
     return stdout if isinstance(stdout, str) else ""
+
+
+def _result_exit_code(result: Any) -> int:
+    if isinstance(result, bool):
+        return 0 if result else 1
+    if isinstance(result, int):
+        return result
+    returncode = getattr(result, "returncode", None)
+    if isinstance(returncode, int):
+        return returncode
+    return 0 if _result_success(result) else 1
 
 
 def _validate_kind(kind: str) -> None:

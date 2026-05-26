@@ -388,7 +388,7 @@ Supporting requirements: `docs/mvp-specs.md`, `README.md`
 
 ---
 
-## Task 10: Ephemeral run lifecycle and exit-code propagation
+## Task 10: Ephemeral run lifecycle and exit-code propagation - DONE
 
 ### Goals
 - Implement isolated one-off sandbox runs suitable for unattended automation.
