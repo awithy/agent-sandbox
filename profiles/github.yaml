@@ -1,0 +1,10 @@
+profiles:
+  github:
+    # Common GitHub source, API, raw content, archive, and release asset endpoints.
+    http_allowlist:
+      - github.com
+      - api.github.com
+      - codeload.github.com
+      - raw.githubusercontent.com
+      - objects.githubusercontent.com
+      - github-releases.githubusercontent.com

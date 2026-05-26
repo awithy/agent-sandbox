@@ -1,0 +1,10 @@
+profiles:
+  openai:
+    # Maintained as a concise allowlist for OpenAI API and account flows.
+    # Projects can extend this profile with additional endpoints as needed.
+    http_allowlist:
+      - api.openai.com
+      - auth.openai.com
+      - platform.openai.com
+      - chatgpt.com
+      - chat.openai.com

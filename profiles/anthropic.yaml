@@ -1,0 +1,8 @@
+profiles:
+  anthropic:
+    # Maintained as a concise allowlist for Anthropic API and account flows.
+    # Projects can extend this profile with additional endpoints as needed.
+    http_allowlist:
+      - api.anthropic.com
+      - console.anthropic.com
+      - claude.ai

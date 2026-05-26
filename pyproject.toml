@@ -18,6 +18,14 @@ agent-sandbox = "agent_sandbox.cli:main"
 [tool.setuptools.packages.find]
 include = ["agent_sandbox*"]
 
+[tool.setuptools.data-files]
+"share/agent-sandbox/profiles" = [
+  "profiles/anthropic.yaml",
+  "profiles/github.yaml",
+  "profiles/npm.yaml",
+  "profiles/openai.yaml",
+]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]

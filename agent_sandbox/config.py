@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import sysconfig
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,6 +34,7 @@ _DEFAULT_CONFIG: ConfigDict = {
     "sandboxes": {},
     "runs": {},
 }
+_BUILTIN_PROFILE_DIR = Path(__file__).resolve().parent.parent / "profiles"
 
 
 @dataclass(frozen=True)
@@ -162,14 +164,67 @@ def default_project_config_path(project_dir: str | Path | None = None) -> Path:
     return Path(project_dir or Path.cwd()) / "agent-sandbox.yaml"
 
 
+def builtin_profile_dirs() -> list[Path]:
+    """Return candidate directories for bundled built-in profile YAML files."""
+
+    candidates = [_BUILTIN_PROFILE_DIR]
+    data_root = sysconfig.get_path("data")
+    if data_root:
+        candidates.append(Path(data_root) / "share" / "agent-sandbox" / "profiles")
+    unique: list[Path] = []
+    for candidate in candidates:
+        resolved = candidate.expanduser()
+        if resolved not in unique:
+            unique.append(resolved)
+    return unique
+
+
+def load_builtin_profiles(profile_dirs: Sequence[str | Path] | None = None) -> ConfigDict:
+    """Load bundled optional profiles from ``profiles/*.yaml``.
+
+    Profile files may either contain a normal ``profiles:`` mapping or a single
+    profile body, in which case the profile name is taken from the file stem.
+    The loader only contributes profile definitions; selecting them remains
+    explicit in sandbox/run config or CLI flags.
+    """
+
+    config: ConfigDict = {"profiles": {}}
+    dirs = [Path(path) for path in profile_dirs] if profile_dirs is not None else builtin_profile_dirs()
+    for profile_dir in dirs:
+        if not profile_dir.exists():
+            continue
+        for profile_file in sorted(profile_dir.glob("*.yaml")):
+            loaded = load_yaml_config(profile_file)
+            if not loaded:
+                continue
+            fragment = _profile_fragment_from_file(profile_file, loaded)
+            config = merge_config(config, fragment)
+    return config
+
+
+def _profile_fragment_from_file(profile_file: Path, loaded: Mapping[str, Any]) -> ConfigDict:
+    if "profiles" in loaded:
+        profiles = _optional_mapping(loaded.get("profiles"), f"{profile_file}:profiles")
+        for name, profile in profiles.items():
+            if not isinstance(name, str) or not name:
+                raise ConfigError(f"{profile_file}: profile names must be non-empty strings")
+            _optional_mapping(profile, f"{profile_file}:profiles.{name}")
+        return {"profiles": copy.deepcopy(dict(profiles))}
+
+    # Convenience form for one-file-per-profile built-ins.
+    _optional_mapping(loaded, str(profile_file))
+    return {"profiles": {profile_file.stem: copy.deepcopy(dict(loaded))}}
+
+
 def _load_file_source_config(
     *,
     host_config_path: str | Path | None = None,
     project_config_path: str | Path | None = None,
 ) -> ConfigDict:
-    """Load and merge built-ins, host config, and project config."""
+    """Load and merge built-ins, built-in profiles, host config, and project config."""
 
     config = built_in_defaults()
+    config = merge_config(config, load_builtin_profiles())
     host_path = default_host_config_path() if host_config_path is None else host_config_path
     project_path = default_project_config_path() if project_config_path is None else project_config_path
     config = merge_config(config, load_yaml_config(host_path))

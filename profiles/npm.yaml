@@ -1,0 +1,7 @@
+profiles:
+  npm:
+    # Common npm package metadata, tarball, and account endpoints.
+    http_allowlist:
+      - registry.npmjs.org
+      - npmjs.com
+      - www.npmjs.com

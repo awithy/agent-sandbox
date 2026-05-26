@@ -45,7 +45,26 @@ Sandboxes should not have direct unrestricted internet access. HTTP/HTTPS egress
 
 ### Profiles
 
-Network allowlists, package/tooling needs, and other common settings should be reusable through named profiles. A sandbox can combine global defaults, selected profiles, and sandbox-specific overrides.
+Network allowlists, package/tooling needs, and other common settings are reusable through named profiles. Built-in optional profiles are provided for `openai`, `anthropic`, `npm`, and `github`; they are not applied unless selected by a sandbox/run config or `agent-sandbox run --profile ...`.
+
+Minimal project config example:
+
+```yaml
+sandboxes:
+  dev:
+    profiles: [openai, github]
+    mounts:
+      - name: project
+        source: .
+        target: /workspace
+        mode: rw
+
+runs:
+  audit:
+    profiles: [anthropic, npm]
+```
+
+Project-local `profiles:` entries can add or override reusable settings. Profile and sandbox/run allowlists are merged deterministically and de-duplicated while preserving first occurrence.
 
 ## Planned CLI shape
 

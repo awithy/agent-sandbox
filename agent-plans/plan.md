@@ -459,7 +459,7 @@ Supporting requirements: `docs/mvp-specs.md`, `README.md`
 
 ---
 
-## Task 12: Built-in provider and development profiles
+## Task 12: Built-in provider and development profiles - DONE
 
 ### Goals
 - Provide reusable default profiles for common model providers and development package/source access.
