@@ -80,6 +80,34 @@ def append_event(
         handle.write(json.dumps(_json_safe(event), sort_keys=True) + "\n")
 
 
+def append_prune_event(
+    state_paths: StatePaths,
+    *,
+    action: str,
+    status: str = "ok",
+    details: Mapping[str, Any] | None = None,
+    now: datetime | None = None,
+) -> None:
+    """Append one global prune audit event under the state root.
+
+    Removed instance log directories disappear during prune, so removal audit
+    entries must live outside the deleted artifact tree.
+    """
+
+    timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
+    event: dict[str, Any] = {
+        "timestamp": timestamp.isoformat().replace("+00:00", "Z"),
+        "action": action,
+        "status": status,
+    }
+    if details:
+        event["details"] = redact(details)
+    state_paths.state_root.mkdir(parents=True, exist_ok=True)
+    event_path = state_paths.state_root / "prune-events.log"
+    with event_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(_json_safe(event), sort_keys=True) + "\n")
+
+
 def redact(value: Any) -> Any:
     """Return a copy of ``value`` with intentionally secret fields redacted."""
 

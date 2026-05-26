@@ -10,12 +10,13 @@ import json
 import shlex
 import shutil
 from collections.abc import Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import Any, TextIO
 
 import yaml
 
-from .audit import append_event, artifact_path, print_log_artifacts, write_command_log, write_exit_status
+from .audit import append_event, append_prune_event, artifact_path, print_log_artifacts, write_command_log, write_exit_status
 from .config import (
     ConfigOverrides,
     docker_bind_mounts_from_config,
@@ -24,10 +25,10 @@ from .config import (
     write_effective_config,
 )
 from .credentials import copy_credentials, export_credentials, runtime_credential_env, runtime_credential_mounts
-from .docker import DEFAULT_TMUX_SESSION, DockerClient, container_name, create_container_plan
+from .docker import DEFAULT_TMUX_SESSION, DockerClient, DockerError, container_name, create_container_plan
 from .images import select_image
 from .network import plan_network_resources, proxy_environment, start_network_resources, stop_network_resources, write_network_artifacts
-from .state import InstancePaths, StateError, StatePaths
+from .state import InstancePaths, PruneCandidate, StateError, StatePaths
 
 
 def _not_implemented(command: str) -> int:
@@ -320,6 +321,90 @@ def _remove_instance_state(instance: InstancePaths) -> None:
             shutil.rmtree(path)
 
 
+def _remove_prune_candidate(candidate: PruneCandidate) -> None:
+    for path in (candidate.instance.data_dir, candidate.instance.log_dir):
+        if not path.exists() and not path.is_symlink():
+            continue
+        if path.is_symlink():
+            raise StateError(f"refusing to prune symlinked instance path: {path}")
+        shutil.rmtree(path)
+
+
+def _candidate_details(candidate: PruneCandidate) -> dict[str, Any]:
+    details: dict[str, Any] = {
+        "kind": candidate.instance.kind,
+        "id": candidate.instance.identifier,
+        "reason": candidate.reason,
+        "data_dir": candidate.instance.data_dir,
+        "log_dir": candidate.instance.log_dir,
+        "retention_days": candidate.retention_days,
+    }
+    if candidate.created_at is not None:
+        details["created_at"] = candidate.created_at
+    return details
+
+
+def _running_skip_reason(candidate: PruneCandidate, docker_client: DockerClient) -> str | None:
+    if candidate.instance.kind != "sandbox":
+        return None
+    main = container_name("sandbox", candidate.instance.identifier)
+    try:
+        if docker_client.container_running(main):
+            return "sandbox container is running"
+    except (DockerError, OSError) as exc:
+        return f"could not determine sandbox running status: {exc}"
+    return None
+
+
+def prune_retained(
+    *,
+    state_paths: StatePaths | None = None,
+    now: datetime | None = None,
+    docker_client: DockerClient | None = None,
+    dry_run: bool = False,
+    stdout: TextIO | None = None,
+) -> int:
+    """Prune retained state/log artifacts whose metadata retention expired.
+
+    Missing or malformed metadata is skipped. Named sandboxes are also skipped
+    when their main container is running, or when running state cannot be
+    determined, so prune does not remove active runtime resources.
+    """
+
+    paths = state_paths or StatePaths.default()
+    client = docker_client or DockerClient()
+    output = stdout or None
+    removed = 0
+    for candidate in paths.scan_prune_candidates(now=now):
+        details = _candidate_details(candidate)
+        if not candidate.eligible:
+            append_prune_event(paths, action="prune.skip", status="skipped", details=details, now=now)
+            if output is not None:
+                print(f"skip\t{candidate.instance.kind}\t{candidate.instance.identifier}\t{candidate.reason}", file=output)
+            continue
+
+        running_reason = _running_skip_reason(candidate, client)
+        if running_reason is not None:
+            details["reason"] = running_reason
+            append_prune_event(paths, action="prune.skip", status="skipped", details=details, now=now)
+            if output is not None:
+                print(f"skip\t{candidate.instance.kind}\t{candidate.instance.identifier}\t{running_reason}", file=output)
+            continue
+
+        if dry_run:
+            append_prune_event(paths, action="prune.dry-run", status="ok", details=details, now=now)
+            if output is not None:
+                print(f"would-remove\t{candidate.instance.kind}\t{candidate.instance.identifier}", file=output)
+            continue
+
+        _remove_prune_candidate(candidate)
+        removed += 1
+        append_prune_event(paths, action="prune.remove", status="ok", details=details, now=now)
+        if output is not None:
+            print(f"removed\t{candidate.instance.kind}\t{candidate.instance.identifier}", file=output)
+    return removed
+
+
 def start(name: str) -> int:
     return start_named_sandbox(name)
 
@@ -441,5 +526,6 @@ def auth_export(name: str) -> int:
     return 0
 
 
-def prune() -> int:
-    return _not_implemented("prune")
+def prune(*, dry_run: bool = False) -> int:
+    prune_retained(dry_run=dry_run)
+    return 0

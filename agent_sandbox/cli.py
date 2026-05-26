@@ -87,7 +87,7 @@ class DefaultDispatcher:
         return lifecycle.auth_export(args.name)
 
     def prune(self, args: argparse.Namespace) -> int:
-        return lifecycle.prune()
+        return lifecycle.prune(dry_run=args.dry_run)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -182,6 +182,7 @@ def build_parser() -> argparse.ArgumentParser:
     auth_export_parser.set_defaults(dispatch_name="auth_export")
 
     prune_parser = subparsers.add_parser("prune", help="prune retained artifacts according to policy")
+    prune_parser.add_argument("--dry-run", action="store_true", help="show eligible artifacts without deleting them")
     prune_parser.set_defaults(dispatch_name="prune")
 
     return parser

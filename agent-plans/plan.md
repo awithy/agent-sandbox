@@ -424,7 +424,7 @@ Supporting requirements: `docs/mvp-specs.md`, `README.md`
 
 ---
 
-## Task 11: Retention and prune
+## Task 11: Retention and prune - DONE
 
 ### Goals
 - Implement retention policy and artifact pruning for old sandbox/run state/logs.
