@@ -128,8 +128,8 @@ def test_default_init_creates_documented_roots(tmp_path, monkeypatch):
     assert (tmp_path / ".local" / "state" / "agent-sandbox").is_dir()
 
 
-def test_default_handler_reports_not_implemented(capsys):
+def test_default_handler_reports_lifecycle_errors(capsys):
     exit_code = cli.main(["start", "dev"])
 
     assert exit_code == 2
-    assert "start is not implemented yet" in capsys.readouterr().err
+    assert "effective config not found" in capsys.readouterr().err

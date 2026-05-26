@@ -156,6 +156,23 @@ class DockerClient:
         args.append(name)
         return self.execute(args)
 
+    def container_exists(self, name: str) -> bool:
+        """Return whether a Docker container exists."""
+
+        _validate_resource_name(name, "container name")
+        result = self.execute(["docker", "container", "inspect", name])
+        return _result_success(result)
+
+    def container_running(self, name: str) -> bool:
+        """Return whether a Docker container is currently running."""
+
+        _validate_resource_name(name, "container name")
+        result = self.execute(["docker", "inspect", "-f", "{{.State.Running}}", name])
+        stdout = _result_stdout(result).strip().lower()
+        if stdout in {"true", "false"}:
+            return stdout == "true"
+        return bool(result) if isinstance(result, bool) else _result_success(result)
+
     def network_create(self, name: str) -> Any:
         return self.execute(network_create_args(name))
 
@@ -254,7 +271,29 @@ def attach_tmux_args(container: str, *, session: str = DEFAULT_TMUX_SESSION) -> 
 
 
 def _default_executor(args: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(args, text=True, check=False)
+    try:
+        # Capture only inspect output needed by status helpers. Other Docker
+        # commands inherit stdio so interactive attach/exec remains usable.
+        capture_output = args[1:2] == ["inspect"] or args[1:3] == ["container", "inspect"]
+        return subprocess.run(args, text=True, capture_output=capture_output, check=False)
+    except OSError as exc:  # pragma: no cover - depends on host Docker installation
+        raise DockerError(f"failed to execute Docker CLI: {exc}") from exc
+
+
+def _result_success(result: Any) -> bool:
+    if isinstance(result, bool):
+        return result
+    if isinstance(result, int):
+        return result == 0
+    returncode = getattr(result, "returncode", None)
+    if isinstance(returncode, int):
+        return returncode == 0
+    return bool(result)
+
+
+def _result_stdout(result: Any) -> str:
+    stdout = getattr(result, "stdout", "")
+    return stdout if isinstance(stdout, str) else ""
 
 
 def _validate_kind(kind: str) -> None:

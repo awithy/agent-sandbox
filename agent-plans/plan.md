@@ -347,7 +347,7 @@ Supporting requirements: `docs/mvp-specs.md`, `README.md`
 
 ---
 
-## Task 9: Interactive sandbox lifecycle
+## Task 9: Interactive sandbox lifecycle - DONE
 
 ### Goals
 - Implement named sandbox create/start/attach/stop/rm/list/status behavior.

@@ -11,6 +11,9 @@ from . import lifecycle, sessions
 from .audit import AuditError
 from .config import ConfigError
 from .credentials import CredentialError
+from .docker import DockerError
+from .images import ImageError
+from .network import NetworkError
 from .state import StateError
 
 
@@ -63,7 +66,7 @@ class DefaultDispatcher:
         return lifecycle.stop(args.name)
 
     def rm(self, args: argparse.Namespace) -> int:
-        return lifecycle.rm(args.name)
+        return lifecycle.rm(args.name, delete_state=args.delete_state)
 
     def list(self, args: argparse.Namespace) -> int:
         return lifecycle.list_sandboxes()
@@ -135,6 +138,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     rm_parser = subparsers.add_parser("rm", help="remove sandbox runtime resources")
     rm_parser.add_argument("name", metavar="NAME")
+    rm_parser.add_argument(
+        "--delete-state",
+        action="store_true",
+        help="also delete retained sandbox data and logs (credentials/sessions included)",
+    )
     rm_parser.set_defaults(dispatch_name="rm")
 
     list_parser = subparsers.add_parser("list", help="list named sandboxes")
@@ -235,7 +243,7 @@ def main(
         message = str(exc) or f"{getattr(args, 'command_name', 'command')} is not implemented"
         print(f"agent-sandbox: {message}", file=stderr)
         return 2
-    except (AuditError, ConfigError, CredentialError, StateError) as exc:
+    except (AuditError, ConfigError, CredentialError, DockerError, ImageError, NetworkError, StateError) as exc:
         print(f"agent-sandbox: {exc}", file=stderr)
         return 2
 
