@@ -9,13 +9,16 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 
+import yaml
+
 from .config import (
     ConfigOverrides,
     resolve_ephemeral_run_config,
     resolve_named_sandbox_config,
     write_effective_config,
 )
-from .state import InstancePaths, StatePaths
+from .credentials import copy_credentials, export_credentials
+from .state import InstancePaths, StateError, StatePaths
 
 
 def _not_implemented(command: str) -> int:
@@ -47,6 +50,7 @@ def prepare_named_sandbox(
     retention_days = int(resolved.config.get("retention", {}).get("days", 30))
     instance = paths.create_named_sandbox(name, retention_days=retention_days)
     write_effective_config(instance.effective_config_path, resolved.config)
+    copy_credentials(resolved.config, instance, project_dir=resolved.project_dir)
     return instance
 
 
@@ -70,6 +74,7 @@ def prepare_ephemeral_run(
     retention_days = int(resolved.config.get("retention", {}).get("days", 30))
     instance = paths.create_run(retention_days=retention_days)
     write_effective_config(instance.effective_config_path, resolved.config)
+    copy_credentials(resolved.config, instance, project_dir=resolved.project_dir)
     return instance
 
 
@@ -118,8 +123,14 @@ def logs(name_or_run: str) -> int:
 
 
 def auth_export(name: str) -> int:
-    del name
-    return _not_implemented("auth export")
+    instance = StatePaths.default().named_sandbox(name)
+    if not instance.effective_config_path.exists():
+        raise StateError(f"effective config not found for sandbox {name!r}")
+    loaded = yaml.safe_load(instance.effective_config_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(loaded, dict):
+        raise StateError(f"effective config must be a mapping: {instance.effective_config_path}")
+    export_credentials(loaded, instance)
+    return 0
 
 
 def prune() -> int:

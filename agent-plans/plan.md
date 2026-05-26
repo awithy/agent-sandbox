@@ -230,7 +230,7 @@ Supporting requirements: `docs/mvp-specs.md`, `README.md`
 
 ---
 
-## Task 6: Credential copying and pi session persistence
+## Task 6: Credential copying and pi session persistence - DONE
 
 ### Goals
 - Copy configured pi credential/config files into sandbox/run state.

@@ -377,6 +377,32 @@ def _validate_credentials(value: Any) -> None:
     mode = credentials.get("mode", "copy")
     if mode not in {"copy", "none"}:
         raise ConfigError("credentials.mode: must be 'copy' or 'none'")
+    sources = credentials.get("sources")
+    if sources is not None:
+        if not isinstance(sources, list):
+            raise ConfigError("credentials.sources: must be a list")
+        for index, source in enumerate(sources):
+            key = f"credentials.sources[{index}]"
+            if isinstance(source, str):
+                if not source:
+                    raise ConfigError(f"{key}: must be a non-empty string")
+            elif isinstance(source, Mapping):
+                if not isinstance(source.get("path"), str) or not source.get("path"):
+                    raise ConfigError(f"{key}.path: must be a non-empty string")
+                if "target" in source:
+                    if not isinstance(source["target"], str) or not source["target"]:
+                        raise ConfigError(f"{key}.target: must be a non-empty string")
+                    target = Path(source["target"])
+                    if target.is_absolute() or any(part == ".." for part in target.parts):
+                        raise ConfigError(f"{key}.target: must be relative within the credential directory")
+            else:
+                raise ConfigError(f"{key}: must be a string or mapping")
+    container_path = credentials.get("container_path")
+    if container_path is not None and (not isinstance(container_path, str) or not container_path.startswith("/")):
+        raise ConfigError("credentials.container_path: must be an absolute container path")
+    export_destination = credentials.get("export_destination")
+    if export_destination is not None and (not isinstance(export_destination, str) or not export_destination):
+        raise ConfigError("credentials.export_destination: must be a non-empty string")
 
 
 def _validate_sessions(value: Any) -> None:
@@ -384,6 +410,9 @@ def _validate_sessions(value: Any) -> None:
     persist = sessions.get("persist", True)
     if not isinstance(persist, bool):
         raise ConfigError("sessions.persist: must be a boolean")
+    container_path = sessions.get("container_path")
+    if container_path is not None and (not isinstance(container_path, str) or not container_path.startswith("/")):
+        raise ConfigError("sessions.container_path: must be an absolute container path")
 
 
 def _validate_mounts(value: Any) -> None:
