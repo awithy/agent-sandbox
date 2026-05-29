@@ -12,6 +12,10 @@ from agent_sandbox.docker import (
     attach_tmux_args,
     container_name,
     create_container_plan,
+    egress_network_name,
+    internal_network_name,
+    network_connect_args,
+    network_create_args,
     network_name,
 )
 from agent_sandbox.images import DEFAULT_BASE_IMAGE, ImageError, build_base_image_plan, select_image
@@ -86,6 +90,62 @@ def test_resource_names_are_per_sandbox_or_run_and_filesystem_safe():
 
     with pytest.raises(DockerError, match="invalid"):
         network_name("sandbox", "../bad")
+
+
+def test_role_aware_network_names_preserve_legacy_helper():
+    assert network_name("sandbox", "dev") == "agent-sandbox-sandbox-dev"
+    assert network_name("sandbox", "dev", role="internal") == "agent-sandbox-sandbox-dev-internal"
+    assert network_name("sandbox", "dev", role="egress") == "agent-sandbox-sandbox-dev-egress"
+    assert internal_network_name("run", "20260101T000000Z-abcdef") == (
+        "agent-sandbox-run-20260101T000000Z-abcdef-internal"
+    )
+    assert egress_network_name("run", "20260101T000000Z-abcdef") == (
+        "agent-sandbox-run-20260101T000000Z-abcdef-egress"
+    )
+
+    with pytest.raises(DockerError, match="invalid network role"):
+        network_name("sandbox", "dev", role="bad")  # type: ignore[arg-type]
+
+
+def test_network_create_args_support_internal_networks():
+    assert network_create_args("agent-sandbox-sandbox-dev-internal", internal=True) == [
+        "docker",
+        "network",
+        "create",
+        "--driver",
+        "bridge",
+        "--internal",
+        "agent-sandbox-sandbox-dev-internal",
+    ]
+    assert network_create_args("agent-sandbox-sandbox-dev-egress") == [
+        "docker",
+        "network",
+        "create",
+        "--driver",
+        "bridge",
+        "agent-sandbox-sandbox-dev-egress",
+    ]
+
+
+def test_network_connect_args_support_optional_aliases():
+    assert network_connect_args(
+        "agent-sandbox-sandbox-dev-egress",
+        "agent-sandbox-sandbox-dev-proxy",
+        aliases=["proxy", "http-proxy"],
+    ) == [
+        "docker",
+        "network",
+        "connect",
+        "--alias",
+        "proxy",
+        "--alias",
+        "http-proxy",
+        "agent-sandbox-sandbox-dev-egress",
+        "agent-sandbox-sandbox-dev-proxy",
+    ]
+
+    with pytest.raises(DockerError, match="network alias"):
+        network_connect_args("agent-sandbox-sandbox-dev-egress", "agent-sandbox-sandbox-dev-proxy", aliases=["--bad"])
 
 
 def test_tmux_attach_args_use_docker_exec_interactive():

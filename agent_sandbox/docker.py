@@ -17,6 +17,7 @@ class DockerError(RuntimeError):
 
 
 InstanceKind = Literal["sandbox", "run"]
+NetworkRole = Literal["internal", "egress"]
 Executor = Callable[[list[str]], Any]
 DEFAULT_CONTAINER_USER = "1000:1000"
 DEFAULT_TMUX_SESSION = "agent-sandbox"
@@ -194,8 +195,11 @@ class DockerClient:
             return stdout == "true"
         return bool(result) if isinstance(result, bool) else _result_success(result)
 
-    def network_create(self, name: str) -> Any:
-        return self.execute(network_create_args(name))
+    def network_create(self, name: str, *, internal: bool = False) -> Any:
+        return self.execute(network_create_args(name, internal=internal))
+
+    def network_connect(self, network: str, container: str, *, aliases: Sequence[str] = ()) -> Any:
+        return self.execute(network_connect_args(network, container, aliases=aliases))
 
     def network_remove(self, name: str) -> Any:
         return self.execute(network_remove_args(name))
@@ -204,11 +208,28 @@ class DockerClient:
         return self.execute(attach_tmux_args(container, session=session))
 
 
-def network_create_args(name: str) -> list[str]:
+def network_create_args(name: str, *, internal: bool = False) -> list[str]:
     """Return argv for creating a per-instance Docker bridge network."""
 
     _validate_resource_name(name, "network name")
-    return ["docker", "network", "create", "--driver", "bridge", name]
+    args = ["docker", "network", "create", "--driver", "bridge"]
+    if internal:
+        args.append("--internal")
+    args.append(name)
+    return args
+
+
+def network_connect_args(network: str, container: str, *, aliases: Sequence[str] = ()) -> list[str]:
+    """Return argv for connecting a container to a Docker network."""
+
+    _validate_resource_name(network, "network name")
+    _validate_resource_name(container, "container name")
+    args = ["docker", "network", "connect"]
+    for alias in aliases:
+        _validate_resource_name(alias, "network alias")
+        args.extend(["--alias", alias])
+    args.extend([network, container])
+    return args
 
 
 def network_remove_args(name: str) -> list[str]:
@@ -266,10 +287,31 @@ def resource_base_name(kind: InstanceKind, identifier: str) -> str:
     return f"{_RESOURCE_PREFIX}-{kind}-{safe_identifier}"
 
 
-def network_name(kind: InstanceKind, identifier: str) -> str:
-    """Return the per-sandbox/per-run Docker network name."""
+def network_name(kind: InstanceKind, identifier: str, *, role: NetworkRole | None = None) -> str:
+    """Return a Docker network name for an instance.
 
-    return resource_base_name(kind, identifier)
+    With no role this preserves the legacy MVP single-network name. AS-1 uses
+    role-aware names for the internal-only main-container network and the
+    egress-capable sidecar network.
+    """
+
+    base = resource_base_name(kind, identifier)
+    if role is None:
+        return base
+    _validate_network_role(role)
+    return f"{base}-{role}"
+
+
+def internal_network_name(kind: InstanceKind, identifier: str) -> str:
+    """Return the AS-1 internal-only network name for an instance."""
+
+    return network_name(kind, identifier, role="internal")
+
+
+def egress_network_name(kind: InstanceKind, identifier: str) -> str:
+    """Return the AS-1 egress-capable sidecar network name for an instance."""
+
+    return network_name(kind, identifier, role="egress")
 
 
 def container_name(kind: InstanceKind, identifier: str, *, role: str = "main") -> str:
@@ -352,6 +394,11 @@ def _result_exit_code(result: Any) -> int:
 def _validate_kind(kind: str) -> None:
     if kind not in {"sandbox", "run"}:
         raise DockerError(f"invalid instance kind: {kind}")
+
+
+def _validate_network_role(role: str) -> None:
+    if role not in {"internal", "egress"}:
+        raise DockerError(f"invalid network role: {role}")
 
 
 def _validate_resource_name(name: str, field: str) -> None:

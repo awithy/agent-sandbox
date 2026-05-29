@@ -640,7 +640,7 @@ Current MVP refs: `docs/mvp-design.md`, `docs/mvp-specs.md`, `README.md`
 
 ---
 
-## Task 16: Docker network primitives for internal and egress networks
+## Task 16: Docker network primitives for internal and egress networks - DONE
 
 ### Goals
 - Add Docker command planning support for per-instance internal and egress networks.
