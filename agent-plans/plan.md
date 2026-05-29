@@ -581,3 +581,373 @@ Supporting requirements: `docs/mvp-specs.md`, `README.md`
 - First implementation mechanism for non-HTTP TCP forwarding.
 - Whether environment customization is implemented with generated Dockerfiles, selected prebuilt images, or both.
 - Exact packaging/distribution format for the host CLI.
+
+---
+
+# AS-1 Post-MVP Implementation Plan: Enforced Proxy-Only Network Egress
+
+Source design: `workflows/changes/AS-1/design.md`  
+Current MVP refs: `docs/mvp-design.md`, `docs/mvp-specs.md`, `README.md`
+
+## AS-1 implementation rules
+
+- Preserve the existing MVP behavior unless a task explicitly changes it.
+- Follow red-green TDD for network policy, Docker command planning, lifecycle orchestration, and docs/example validation.
+- Unit tests must not require Docker; real Docker checks remain opt-in integration tests.
+- Fail closed when enforced network isolation cannot be planned or created.
+- Never implement broad access by using privileged containers, host networking, host PID/user namespace sharing, Docker socket mounts, or host firewall mutation.
+- Treat “open internet” as public HTTP/HTTPS through a proxy, not arbitrary raw TCP/UDP access from the main container.
+- Keep documentation honest about Docker’s threat-model limits while accurately documenting the stronger AS-1 network posture.
+
+---
+
+## Task 15: AS-1 network policy config model and validation
+
+### Goals
+- Introduce an explicit network policy model for enforced HTTP(S) egress.
+- Preserve compatibility with existing `http_allowlist` configuration.
+- Make “open public HTTP(S)” explicit and auditable.
+
+### Requirements
+- Add `network.http.mode` with supported values: `allowlist`, `open`, and `none`.
+- Add `network.http.deny_private`, defaulting to `true`.
+- Add optional proxy image/config keys needed by later tasks, without starting runtime resources here.
+- Existing `http_allowlist` must continue to work and imply `allowlist` mode when `network.http.mode` is omitted.
+- Invalid modes, non-boolean `deny_private`, and contradictory config must fail during config validation.
+
+### Steps
+1. Write failing config tests for default mode resolution, legacy `http_allowlist` compatibility, explicit `open`, explicit `none`, invalid values, and merge precedence.
+2. Add structured helpers in `agent_sandbox/config.py` to normalize HTTP policy into the effective config.
+3. Ensure `write_effective_config()` persists the normalized policy.
+4. Add tests proving selected profiles can contribute `network.http` fragments deterministically.
+5. Update sample configs only after validation behavior is green.
+
+### Doc/code refs
+- Design: `workflows/changes/AS-1/design.md` sections “HTTP(S) policy model” and “Full outbound internet clarification”.
+- Current config code: `agent_sandbox/config.py`, `tests/test_config.py`, `tests/test_profiles.py`.
+- Current examples: `examples/agent-sandbox.yaml`, `tests/test_examples.py`.
+
+### Constraints
+- Do not break existing MVP configs that only use `http_allowlist`.
+- Do not silently convert `open` into unrestricted non-proxy networking.
+- Keep validation errors actionable and path-specific.
+
+### Acceptance criteria
+- Unit tests cover all supported HTTP modes and invalid inputs.
+- Effective config contains a normalized `network.http` section.
+- Legacy allowlist-only configs still validate and retain deny-by-default semantics.
+- `network.http.mode: open` is explicit in the effective config and does not imply non-HTTP access.
+
+---
+
+## Task 16: Docker network primitives for internal and egress networks
+
+### Goals
+- Add Docker command planning support for per-instance internal and egress networks.
+- Keep network command generation testable without Docker.
+
+### Requirements
+- Add role-aware network names:
+  - `agent-sandbox-<kind>-<id>-internal`,
+  - `agent-sandbox-<kind>-<id>-egress`.
+- Add Docker `network create --internal` support.
+- Add Docker `network connect` support with optional aliases.
+- Preserve legacy single-network name helpers for cleanup/migration where needed.
+
+### Steps
+1. Write failing tests in `tests/test_docker.py` for internal/egress name generation, `network create --internal`, normal egress network creation, and `network connect` args.
+2. Implement network role helpers in `agent_sandbox/docker.py`.
+3. Extend `DockerClient` with `network_connect()` and any small command rendering helpers.
+4. Add validation tests for resource names and aliases.
+5. Refactor existing callers only where required to keep current tests green.
+
+### Doc/code refs
+- Design: `workflows/changes/AS-1/design.md` sections “Docker planning changes” and “Why Docker --internal is the key change”.
+- Code: `agent_sandbox/docker.py`, `tests/test_docker.py`.
+- Current network planner: `agent_sandbox/network.py`.
+
+### Constraints
+- Do not require Docker in unit tests.
+- Do not remove old `network_name()` until lifecycle cleanup can handle legacy resources.
+- Do not attach the main container to egress-capable networks in any new planner API.
+
+### Acceptance criteria
+- Docker planning tests prove internal networks include `--internal`.
+- Egress network plans do not include `--internal`.
+- Network connect args support aliases for proxy/service sidecars.
+- Legacy network name helper remains available for cleanup compatibility.
+
+---
+
+## Task 17: Proxy engine and policy rendering for public HTTP(S) with private CIDR denial
+
+### Goals
+- Replace or augment Tinyproxy with a proxy policy renderer that can deny private/local CIDRs.
+- Support both allowlist mode and open-public-HTTP(S) mode.
+
+### Requirements
+- Render proxy config for:
+  - `network.http.mode: allowlist`, allowing only configured domains;
+  - `network.http.mode: open`, allowing public HTTP(S) while denying private/local/link-local destinations;
+  - `network.http.mode: none`, planning no HTTP proxy.
+- Include IPv4 and IPv6 private/local deny ACLs when `deny_private: true`.
+- Select or add proxy container assets suitable for non-root/rootless Docker operation.
+- Keep generated policy artifacts auditable.
+
+### Steps
+1. Write failing tests in `tests/test_network.py` for allowlist rendering, open-mode rendering, private CIDR deny rules, IPv6 deny rules, and proxy-disabled mode.
+2. Choose the AS-1 proxy implementation path:
+   - preferred: add Squid config template/assets, or
+   - compatibility path: retain Tinyproxy only for allowlist mode and require Squid for `open` + `deny_private`.
+3. Implement proxy policy models/renderers in `agent_sandbox/network.py` or a focused module if it becomes large.
+4. Add/update container assets under `containers/` as needed.
+5. Persist rendered proxy config and policy summary under the instance network artifact directory.
+6. Keep old Tinyproxy tests passing or deliberately update them with compatibility assertions.
+
+### Doc/code refs
+- Design: `workflows/changes/AS-1/design.md` sections “HTTP(S) proxy implementation” and “Security considerations”.
+- Current code/assets: `agent_sandbox/network.py`, `containers/tinyproxy.conf.tmpl`, `tests/test_network.py`.
+- Image selection/build code: `agent_sandbox/images.py`, `containers/Dockerfile.base` if new assets are packaged.
+
+### Constraints
+- Do not claim private CIDR denial unless the rendered proxy policy enforces it after destination resolution.
+- Do not implement `open` mode by clearing the proxy filter while leaving main direct egress available.
+- Do not grant proxy sidecars extra Linux capabilities unless a later task justifies it explicitly.
+
+### Acceptance criteria
+- Tests prove allowlist mode allows only configured domains.
+- Tests prove open mode includes public allow behavior plus private/local deny rules.
+- Tests prove proxy-disabled mode does not generate proxy env or proxy sidecar plans.
+- Rendered artifacts are deterministic and included in audit/network artifact output.
+
+---
+
+## Task 18: Dual-network resource planner for proxy and service sidecars
+
+### Goals
+- Plan the AS-1 topology: main container on internal network only; egress-capable sidecars dual-homed.
+- Preserve explicit non-HTTP service behavior while preventing broad main-container egress.
+
+### Requirements
+- `NetworkResources` must represent internal and egress networks separately.
+- Proxy sidecar primary network must be internal with stable alias such as `proxy`.
+- Proxy sidecar must have an egress network attachment when HTTP mode is not `none`.
+- Service sidecars must be created on internal network with configured aliases and connected to egress.
+- Main container plans must use the internal network only.
+- Network artifact JSON must record topology and policy.
+
+### Steps
+1. Write failing unit tests for network resource planning with HTTP allowlist, HTTP open, HTTP none, enabled services, disabled services, and multiple concurrent sandbox/run IDs.
+2. Refactor `agent_sandbox/network.py` data classes to include `internal_network_name`, optional `egress_network_name`, proxy plan, service plans, and sidecar egress attachments.
+3. Update `proxy_environment()` to use the stable internal proxy alias rather than a container name that implies topology.
+4. Update `_container_plan()` in `agent_sandbox/lifecycle.py` to use the internal network for main containers.
+5. Update artifact writing to include topology JSON, policy JSON, and rendered proxy config paths.
+6. Ensure tests prove no cross-sandbox network reuse.
+
+### Doc/code refs
+- Design: `workflows/changes/AS-1/design.md` sections “Proposed architecture”, “Non-HTTP service rules”, and “Environment variables”.
+- Code: `agent_sandbox/network.py`, `agent_sandbox/lifecycle.py`, `agent_sandbox/docker.py`.
+- Tests: `tests/test_network.py`, `tests/test_lifecycle_interactive.py`, `tests/test_lifecycle_ephemeral.py`.
+
+### Constraints
+- Do not attach main container plans to egress networks.
+- Do not put broad Docker network ranges into `NO_PROXY`.
+- Explicit service rules may target private/LAN addresses only because each rule is a deliberate named exception.
+
+### Acceptance criteria
+- Unit tests prove the main container uses only the internal network.
+- Unit tests prove proxy/service sidecars are dual-homed when they need egress.
+- HTTP-disabled configs create no proxy sidecar and no proxy env.
+- Network artifacts clearly show internal and egress network names and sidecar attachments.
+
+---
+
+## Task 19: Lifecycle orchestration for AS-1 topology and cleanup
+
+### Goals
+- Start and stop runtime resources in the correct AS-1 order.
+- Make cleanup idempotent and migration-safe.
+
+### Requirements
+- Startup order:
+  1. create internal network with `--internal`,
+  2. create egress network when needed,
+  3. create proxy on internal network with alias,
+  4. connect proxy to egress,
+  5. start proxy,
+  6. create/connect/start service sidecars,
+  7. create/start main container on internal network only.
+- Stop/remove order must remove containers before networks.
+- Ephemeral runs must clean all runtime resources in `finally` paths.
+- Cleanup should best-effort remove legacy single-network resources.
+
+### Steps
+1. Write failing fake-Docker lifecycle tests for named start/stop/rm call order and ephemeral run cleanup order.
+2. Implement `start_network_resources()` and `stop_network_resources()` for dual-network resources.
+3. Update `start_named_sandbox()`, `stop_named_sandbox()`, `remove_named_sandbox()`, and `run_ephemeral()` to use the AS-1 planner.
+4. Add failed-event audit coverage when network or sidecar startup fails.
+5. Ensure repeated stop/rm remains safe when some resources are already absent.
+6. Keep existing lifecycle tests green by updating fakes for new Docker calls.
+
+### Doc/code refs
+- Design: `workflows/changes/AS-1/design.md` sections “Lifecycle orchestration” and “Migration and compatibility”.
+- Code: `agent_sandbox/lifecycle.py`, `agent_sandbox/network.py`, `agent_sandbox/docker.py`, `agent_sandbox/audit.py`.
+- Tests: `tests/test_lifecycle_interactive.py`, `tests/test_lifecycle_ephemeral.py`, `tests/test_network.py`.
+
+### Constraints
+- Always clean up ephemeral runtime resources after command completion or failure.
+- Do not delete persisted state/logs/sessions during stop.
+- Fail closed if internal network creation fails.
+- Avoid swallowing non-zero child command exit codes.
+
+### Acceptance criteria
+- Fake orchestration tests verify the required startup and teardown order.
+- Tests prove ephemeral cleanup removes main, sidecars, egress network, and internal network.
+- Tests prove legacy single-network cleanup is attempted without failing modern cleanup.
+- Failed network startup emits a parseable audit event without exposing secrets.
+
+---
+
+## Task 20: Opt-in Docker integration tests for enforced egress
+
+### Goals
+- Validate AS-1 against a real Docker daemon without making unit tests depend on Docker.
+- Prove direct proxy bypass fails while proxied public HTTP(S) works.
+
+### Requirements
+- Integration tests remain behind `AGENT_SANDBOX_RUN_DOCKER_TESTS=1` and `pytest -m integration`.
+- Tests must use temporary state/config roots and clean up containers/networks even on failure.
+- Tests should inspect Docker network attachments where possible.
+- Tests should skip with clear diagnostics if Docker/rootless features required by AS-1 are unavailable.
+
+### Steps
+1. Write integration tests that create an AS-1 ephemeral run or named sandbox with `network.http.mode: open`.
+2. Verify direct bypass fails from the main container, e.g. unset proxy env and attempt direct `curl --noproxy '*'` to a public HTTPS endpoint.
+3. Verify proxied public HTTP(S) succeeds.
+4. Verify proxy-denied private/local HTTP(S) behavior with a deterministic test target when practical.
+5. Inspect Docker metadata to prove main is attached only to `*-internal` and proxy is attached to both internal and egress networks.
+6. Add cleanup helpers for new network names and legacy names.
+
+### Doc/code refs
+- Design: `workflows/changes/AS-1/design.md` section “Integration tests, opt-in”.
+- Current integration tests: `tests/integration/test_docker_smoke.py`.
+- Code: `agent_sandbox/docker.py`, `agent_sandbox/network.py`, `agent_sandbox/lifecycle.py`.
+
+### Constraints
+- Default `pytest` must not require Docker.
+- Avoid flaky external dependencies where possible; use short timeouts and clear skip/fail messages.
+- Do not run tests that require privileged Docker or host network access.
+
+### Acceptance criteria
+- Default test suite still passes without Docker.
+- Opt-in integration tests demonstrate direct main-container egress is blocked.
+- Opt-in integration tests demonstrate proxied public HTTP(S) succeeds.
+- Docker inspect assertions prove the intended network topology.
+
+---
+
+## Task 21: User-facing sample project for public HTTP(S), no LAN, workspace-only access
+
+### Goals
+- Provide a realistic sample project for manual testing of AS-1.
+- Demonstrate the common workflow: one writable workspace, public HTTP(S) through proxy, no local/LAN access by default.
+
+### Requirements
+- Add or update an example config using `network.http.mode: open` and one workspace mount.
+- Keep the sample safe: no host home mount, no Docker socket, no privileged runtime, no direct raw-network claims.
+- Include a README or comments explaining what is and is not allowed.
+- Cover sample parsing/validation with tests.
+
+### Steps
+1. Write/update example validation tests that load the sample config and assert normalized HTTP policy, workspace mount path, and selected profiles if any.
+2. Add a sample under `examples/` or document the externally created sample path convention.
+3. Include manual smoke commands for `agent-sandbox create/start/attach/stop` and `agent-sandbox run`.
+4. Add expected outcomes for proxied and direct-bypass network checks after AS-1 is implemented.
+5. Ensure docs do not claim arbitrary non-HTTP internet access.
+
+### Doc/code refs
+- Existing example: `examples/agent-sandbox.yaml`, `tests/test_examples.py`.
+- User sample path: `~/projects/agent-sandbox-samples/internet-workspace` for manual local experiments.
+- Design: `workflows/changes/AS-1/design.md` section “Sample config for first manual test”.
+
+### Constraints
+- Repository examples must be portable and not depend on user-specific absolute paths.
+- Do not include real credentials or secret-looking values.
+- Do not instruct users to disable proxy env as a supported workflow except for bypass-failure testing.
+
+### Acceptance criteria
+- Example config validates in automated tests.
+- Example mounts only a project workspace directory.
+- Example documents public HTTP(S) proxy mode and private/LAN denial clearly.
+- Manual test commands are copy-pastable from docs.
+
+---
+
+## Task 22: Refactor MVP docs into longer-lived product documentation
+
+### Goals
+- Move beyond MVP planning docs toward maintainable product/developer docs.
+- Update security and network documentation to reflect AS-1 accurately.
+
+### Requirements
+- Keep historical MVP docs available or clearly marked as historical planning material.
+- Add longer-lived docs for:
+  - architecture/design,
+  - configuration reference,
+  - network/security model,
+  - lifecycle commands,
+  - development/testing.
+- README should become a concise getting-started guide that links to detailed docs.
+- Docs must warn about Docker threat-model limits and sensitive retained artifacts.
+- Docs must distinguish allowlisted HTTP(S), open public HTTP(S), explicit non-HTTP services, and unsupported arbitrary egress.
+
+### Steps
+1. Write failing docs/example tests if docs include machine-readable config snippets that encode product behavior.
+2. Create or refactor docs, for example:
+   - `docs/design.md`,
+   - `docs/configuration.md`,
+   - `docs/networking.md`,
+   - `docs/security.md`,
+   - `docs/development.md`.
+3. Mark `docs/mvp-design.md` and `docs/mvp-specs.md` as historical MVP planning docs or move their enduring content into the new docs.
+4. Update README to link to the new docs and remove stale MVP-stage caveats that are no longer accurate.
+5. Document AS-1 migration/compatibility behavior for existing configs.
+6. Document opt-in integration test commands and rootless Docker diagnostics.
+
+### Doc/code refs
+- Current docs: `README.md`, `docs/mvp-design.md`, `docs/mvp-specs.md`, `workflows/changes/AS-1/design.md`.
+- Examples/tests: `examples/agent-sandbox.yaml`, `tests/test_examples.py`, possible new docs snippet tests.
+- CLI refs: `agent_sandbox/cli.py`.
+
+### Constraints
+- Do not overstate isolation; Docker is still not a perfect security boundary.
+- Keep docs aligned with implemented behavior, not planned behavior.
+- Avoid user-specific paths in repository docs except clearly labeled examples.
+
+### Acceptance criteria
+- README is a concise current usage guide, not an MVP planning document.
+- Longer-lived docs describe architecture, config, networking, security, lifecycle, and development workflows.
+- Historical MVP docs are clearly labeled or superseded.
+- Config snippets in docs/examples pass validation tests where practical.
+- Docs clearly state that logs/sessions may contain secrets.
+
+---
+
+## AS-1 suggested delivery order
+
+1. Task 15: AS-1 network policy config model and validation
+2. Task 16: Docker network primitives for internal and egress networks
+3. Task 17: Proxy engine and policy rendering for public HTTP(S) with private CIDR denial
+4. Task 18: Dual-network resource planner for proxy and service sidecars
+5. Task 19: Lifecycle orchestration for AS-1 topology and cleanup
+6. Task 20: Opt-in Docker integration tests for enforced egress
+7. Task 21: User-facing sample project for public HTTP(S), no LAN, workspace-only access
+8. Task 22: Refactor MVP docs into longer-lived product documentation
+
+## AS-1 open decisions to resolve before/during implementation
+
+- Whether to replace Tinyproxy entirely with Squid or support both engines during migration.
+- Which Squid image/container assets to use and how to keep them rootless/non-root friendly.
+- Whether `network.http.mode: open` should be exposed as a built-in profile such as `public-http` or require direct config.
+- Whether explicit service rules should require an additional `allow_private: true` when targeting RFC1918/private addresses.
+- Whether DNS lookup leakage from the main container on the internal Docker network needs additional mitigation.
