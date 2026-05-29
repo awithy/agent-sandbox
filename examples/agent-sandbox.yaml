@@ -22,6 +22,13 @@ sessions:
   persist: true
   container_path: /home/agent/.pi/sessions
 
+# AS-1 HTTP(S) policy. allowlist mode preserves deny-by-default semantics;
+# selected profiles and per-sandbox/run http_allowlist entries add destinations.
+network:
+  http:
+    mode: allowlist
+    deny_private: true
+
 # Optional project-local profiles. Built-ins include openai, anthropic, npm,
 # and github; select them explicitly per sandbox/run.
 profiles:

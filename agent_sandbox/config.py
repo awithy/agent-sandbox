@@ -22,9 +22,12 @@ class ConfigError(ValueError):
 ConfigDict = dict[str, Any]
 
 _COLLECTION_KEYS = {"profiles", "sandboxes", "runs"}
+_HTTP_MODES = {"allowlist", "open", "none"}
+_DEFAULT_HTTP_DENY_PRIVATE = True
 _DEFAULT_CONFIG: ConfigDict = {
     "retention": {"days": DEFAULT_RETENTION_DAYS},
     "http_allowlist": [],
+    "network": {},
     "mounts": [],
     "env": {},
     "credentials": {"mode": "copy"},
@@ -337,6 +340,7 @@ def _resolve_instance(
     effective["selected_profiles"] = profiles
     if identifier is not None:
         effective[instance_key] = identifier
+    effective["network"] = _network_with_normalized_http_policy(effective)
     project_dir = _project_dir(project_config_path)
     validate_config(effective)
     effective["mounts"] = normalized_mount_config(effective.get("mounts", []), project_dir=project_dir)
@@ -390,6 +394,61 @@ def _project_dir(project_config_path: str | Path | None) -> Path:
     return Path(project_config_path).expanduser().resolve().parent
 
 
+def normalized_http_policy(config: Mapping[str, Any]) -> ConfigDict:
+    """Return normalized ``network.http`` policy for an effective config.
+
+    Legacy ``http_allowlist`` remains supported. If ``network.http.mode`` is
+    omitted, the policy is allowlist mode regardless of whether the allowlist is
+    empty. Explicit ``open`` or ``none`` modes reject non-empty legacy
+    allowlists because those entries would otherwise be ignored.
+    """
+
+    network = _optional_mapping(config.get("network", {}), "network")
+    http = _optional_mapping(network.get("http", {}), "network.http")
+    policy = copy.deepcopy(dict(http))
+
+    raw_mode = policy.get("mode")
+    if raw_mode is None:
+        mode = "allowlist"
+    elif isinstance(raw_mode, str) and raw_mode in _HTTP_MODES:
+        mode = raw_mode
+    else:
+        allowed = ", ".join(sorted(_HTTP_MODES))
+        raise ConfigError(f"network.http.mode: must be one of {allowed}")
+
+    raw_deny_private = policy.get("deny_private", _DEFAULT_HTTP_DENY_PRIVATE)
+    if not isinstance(raw_deny_private, bool):
+        raise ConfigError("network.http.deny_private: must be a boolean")
+
+    allowlist = config.get("http_allowlist", [])
+    _validate_string_list(allowlist, "http_allowlist")
+    if allowlist and mode in {"open", "none"}:
+        raise ConfigError(
+            f"network.http.mode: {mode!r} cannot be combined with http_allowlist; "
+            "use mode 'allowlist' or remove the allowlist"
+        )
+
+    proxy_image = policy.get("proxy_image")
+    if proxy_image is not None and (not isinstance(proxy_image, str) or not proxy_image):
+        raise ConfigError("network.http.proxy_image: must be a non-empty string")
+
+    policy["mode"] = mode
+    policy["deny_private"] = raw_deny_private
+    return policy
+
+
+def _network_with_normalized_http_policy(config: Mapping[str, Any]) -> ConfigDict:
+    network = copy.deepcopy(dict(_optional_mapping(config.get("network", {}), "network")))
+    network["http"] = normalized_http_policy(config)
+    return network
+
+
+def _validate_network(config: Mapping[str, Any]) -> None:
+    # Normalization performs all current network.http schema and compatibility
+    # validation while preserving optional future network subsections.
+    normalized_http_policy(config)
+
+
 def validate_config(config: Mapping[str, Any]) -> None:
     """Validate the effective config and raise actionable errors."""
 
@@ -399,6 +458,7 @@ def validate_config(config: Mapping[str, Any]) -> None:
         raise ConfigError("retention.days: must be a non-negative integer")
 
     _validate_string_list(config.get("http_allowlist", []), "http_allowlist")
+    _validate_network(config)
     _validate_env(config.get("env", {}))
     _validate_credentials(config.get("credentials", {}))
     _validate_sessions(config.get("sessions", {}))

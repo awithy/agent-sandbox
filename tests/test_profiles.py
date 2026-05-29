@@ -40,6 +40,27 @@ def test_builtin_profiles_can_be_selected_by_named_sandbox(tmp_path: Path):
     assert "api.github.com" in resolved.config["http_allowlist"]
 
 
+def test_profiles_contribute_network_http_fragments_in_selected_order(tmp_path: Path):
+    project = write_yaml(
+        tmp_path / "agent-sandbox.yaml",
+        {
+            "profiles": {
+                "loose-private": {"network": {"http": {"deny_private": False}}},
+                "disable-http": {"network": {"http": {"mode": "none"}}},
+            },
+            "sandboxes": {"dev": {"profiles": ["loose-private", "disable-http"]}},
+        },
+    )
+
+    resolved = resolve_named_sandbox_config(
+        "dev",
+        host_config_path=tmp_path / "missing-host.yaml",
+        project_config_path=project,
+    )
+
+    assert resolved.config["network"]["http"] == {"deny_private": False, "mode": "none"}
+
+
 def test_builtin_profiles_merge_in_selected_order_and_allowlist_dedupes(tmp_path: Path):
     project = write_yaml(
         tmp_path / "agent-sandbox.yaml",

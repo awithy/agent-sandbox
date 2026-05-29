@@ -601,7 +601,7 @@ Current MVP refs: `docs/mvp-design.md`, `docs/mvp-specs.md`, `README.md`
 
 ---
 
-## Task 15: AS-1 network policy config model and validation
+## Task 15: AS-1 network policy config model and validation - DONE
 
 ### Goals
 - Introduce an explicit network policy model for enforced HTTP(S) egress.

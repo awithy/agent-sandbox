@@ -191,6 +191,113 @@ def test_ephemeral_config_accepts_cli_profiles_after_run_profiles(tmp_path: Path
     assert resolved.config["http_allowlist"] == ["base.example", "cli.example"]
 
 
+def test_http_policy_defaults_to_allowlist_with_private_denial(tmp_path: Path):
+    project = write_yaml(tmp_path / "agent-sandbox.yaml", {"sandboxes": {"dev": {}}})
+
+    resolved = resolve_named_sandbox_config(
+        "dev",
+        host_config_path=tmp_path / "missing-host.yaml",
+        project_config_path=project,
+    )
+
+    assert resolved.config["network"]["http"]["mode"] == "allowlist"
+    assert resolved.config["network"]["http"]["deny_private"] is True
+    assert resolved.config["http_allowlist"] == []
+
+
+def test_legacy_http_allowlist_implies_allowlist_policy(tmp_path: Path):
+    project = write_yaml(
+        tmp_path / "agent-sandbox.yaml",
+        {"sandboxes": {"dev": {"http_allowlist": ["api.example"]}}},
+    )
+
+    resolved = resolve_named_sandbox_config(
+        "dev",
+        host_config_path=tmp_path / "missing-host.yaml",
+        project_config_path=project,
+    )
+
+    assert resolved.config["network"]["http"]["mode"] == "allowlist"
+    assert resolved.config["network"]["http"]["deny_private"] is True
+    assert resolved.config["http_allowlist"] == ["api.example"]
+
+
+def test_explicit_http_open_and_none_modes_are_normalized(tmp_path: Path):
+    project = write_yaml(
+        tmp_path / "agent-sandbox.yaml",
+        {
+            "sandboxes": {
+                "open": {"network": {"http": {"mode": "open"}}},
+                "none": {"network": {"http": {"mode": "none", "deny_private": False}}},
+            }
+        },
+    )
+
+    open_config = resolve_named_sandbox_config(
+        "open",
+        host_config_path=tmp_path / "missing-host.yaml",
+        project_config_path=project,
+    ).config
+    none_config = resolve_named_sandbox_config(
+        "none",
+        host_config_path=tmp_path / "missing-host.yaml",
+        project_config_path=project,
+    ).config
+
+    assert open_config["network"]["http"] == {"mode": "open", "deny_private": True}
+    assert none_config["network"]["http"] == {"mode": "none", "deny_private": False}
+
+
+def test_http_policy_rejects_invalid_values(tmp_path: Path):
+    invalid_mode = write_yaml(
+        tmp_path / "invalid-mode.yaml",
+        {"sandboxes": {"dev": {"network": {"http": {"mode": "maybe"}}}}},
+    )
+    invalid_deny = write_yaml(
+        tmp_path / "invalid-deny.yaml",
+        {"sandboxes": {"dev": {"network": {"http": {"deny_private": "yes"}}}}},
+    )
+
+    with pytest.raises(ConfigError, match="network.http.mode"):
+        resolve_named_sandbox_config(
+            "dev",
+            host_config_path=tmp_path / "missing-host.yaml",
+            project_config_path=invalid_mode,
+        )
+    with pytest.raises(ConfigError, match="network.http.deny_private"):
+        resolve_named_sandbox_config(
+            "dev",
+            host_config_path=tmp_path / "missing-host.yaml",
+            project_config_path=invalid_deny,
+        )
+
+
+def test_http_policy_rejects_contradictory_allowlist_for_open_or_none(tmp_path: Path):
+    project = write_yaml(
+        tmp_path / "agent-sandbox.yaml",
+        {
+            "sandboxes": {
+                "open": {
+                    "http_allowlist": ["api.example"],
+                    "network": {"http": {"mode": "open"}},
+                },
+                "none": {
+                    "http_allowlist": ["api.example"],
+                    "network": {"http": {"mode": "none"}},
+                },
+            }
+        },
+    )
+
+    for name in ("open", "none"):
+        with pytest.raises(ConfigError, match="network.http.mode"):
+            resolve_named_sandbox_config(
+                name,
+                host_config_path=tmp_path / "missing-host.yaml",
+                project_config_path=project,
+            )
+
+
 def test_effective_config_is_written_as_yaml(tmp_path: Path):
     output = tmp_path / "state" / "effective-config.yaml"
 
@@ -223,4 +330,5 @@ def test_prepare_named_sandbox_persists_effective_config(tmp_path: Path):
     effective = yaml.safe_load(instance.effective_config_path.read_text(encoding="utf-8"))
     assert effective["retention"]["days"] == 12
     assert effective["http_allowlist"] == ["api.example"]
+    assert effective["network"]["http"] == {"mode": "allowlist", "deny_private": True}
     assert instance.metadata_path.exists()

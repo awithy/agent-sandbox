@@ -17,6 +17,7 @@ def test_example_config_validates_for_named_sandbox():
     )
 
     assert resolved.config["sandbox"] == "dev"
+    assert resolved.config["network"]["http"] == {"mode": "allowlist", "deny_private": True}
     assert resolved.config["selected_profiles"] == ["openai", "github"]
     assert resolved.config["mounts"][0]["source"] == str((REPO_ROOT / "examples").resolve())
 
