@@ -1,0 +1,15 @@
+# Squid proxy sidecar image for AS-1 network enforcement.
+# Build example:
+#   docker build -f containers/Dockerfile.proxy -t agent-sandbox/squid-proxy:latest containers
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends squid ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --shell /usr/sbin/nologin --uid 1000 agent \
+    && mkdir -p /var/spool/squid /var/log/squid /run/squid \
+    && chown -R agent:agent /var/spool/squid /var/log/squid /run/squid
+
+USER agent
+EXPOSE 8888
+ENTRYPOINT ["squid", "-N", "-f", "/etc/squid/squid.conf"]

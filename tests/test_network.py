@@ -11,8 +11,10 @@ from agent_sandbox.docker import DockerClient, network_name
 from agent_sandbox.lifecycle import prepare_named_sandbox
 from agent_sandbox.network import (
     DEFAULT_PROXY_PORT,
+    HttpPolicy,
     plan_network_resources,
     proxy_environment,
+    render_squid_config,
     render_tinyproxy_config,
     render_tinyproxy_filter,
     service_plans_from_config,
@@ -57,8 +59,56 @@ def test_proxy_environment_points_to_per_instance_proxy_endpoint():
         "HTTP_PROXY": "http://agent-sandbox-sandbox-dev-proxy:8888",
         "HTTPS_PROXY": "http://agent-sandbox-sandbox-dev-proxy:8888",
         "NO_PROXY": "localhost,127.0.0.1",
+        "http_proxy": "http://agent-sandbox-sandbox-dev-proxy:8888",
+        "https_proxy": "http://agent-sandbox-sandbox-dev-proxy:8888",
+        "no_proxy": "localhost,127.0.0.1",
     }
+    assert resources.proxy is not None
     assert resources.proxy.network == "agent-sandbox-sandbox-dev"
+
+
+def test_squid_allowlist_mode_renders_domains_and_private_cidr_denies():
+    config = render_squid_config(
+        ["github.com", "api.example.com"],
+        policy=HttpPolicy(mode="allowlist", deny_private=True),
+    )
+
+    assert config is not None
+    assert "# HTTP policy mode: allowlist" in config
+    assert "acl allowed_domains dstdomain github.com .github.com api.example.com .api.example.com" in config
+    assert "http_access allow allowed_domains" in config
+    assert "http_access deny all" in config
+    assert "acl private_dst dst 10.0.0.0/8" in config
+    assert "acl private_dst dst 169.254.0.0/16" in config
+    assert "acl private6_dst dst fc00::/7" in config
+    assert "http_access deny private_dst" in config
+    assert config.index("http_access deny private_dst") < config.index("http_access allow allowed_domains")
+
+
+def test_squid_open_mode_allows_public_http_while_denying_private_ranges():
+    config = render_squid_config([], policy=HttpPolicy(mode="open", deny_private=True))
+
+    assert config is not None
+    assert "# HTTP policy mode: open" in config
+    assert "acl allowed_domains" not in config
+    assert "http_access allow all" in config
+    assert "acl private_dst dst 192.168.0.0/16" in config
+    assert "acl private6_dst dst fe80::/10" in config
+    assert config.index("http_access deny private_dst") < config.index("http_access allow all")
+
+
+def test_proxy_disabled_mode_plans_no_proxy_or_proxy_environment(tmp_path: Path):
+    resources = plan_network_resources(
+        kind="sandbox",
+        identifier="dev",
+        config={"network": {"http": {"mode": "none", "deny_private": True}}},
+        data_dir=tmp_path,
+    )
+
+    assert resources.http_policy.mode == "none"
+    assert resources.proxy is None
+    assert proxy_environment(resources.proxy) == {}
+    assert render_squid_config([], policy=resources.http_policy) is None
 
 
 def test_non_http_service_plans_include_only_enabled_services_and_are_narrow():
@@ -116,6 +166,9 @@ def test_each_sandbox_and_run_gets_separate_network_and_resource_names():
     assert other.network_name == network_name("sandbox", "other")
     assert run.network_name == network_name("run", "20260101T000000Z-abcdef")
     assert len({dev.network_name, other.network_name, run.network_name}) == 3
+    assert dev.proxy is not None
+    assert other.proxy is not None
+    assert run.proxy is not None
     assert len({dev.proxy.container_name, other.proxy.container_name, run.proxy.container_name}) == 3
 
 
@@ -150,8 +203,12 @@ def test_prepare_named_sandbox_writes_proxy_and_service_artifacts_and_audit_even
     )
 
     network_dir = instance.data_dir / "network"
+    assert (network_dir / "squid.conf").exists()
     assert (network_dir / "tinyproxy.conf").exists()
+    squid_text = (network_dir / "squid.conf").read_text(encoding="utf-8")
     filter_text = (network_dir / "tinyproxy.filter").read_text(encoding="utf-8")
+    assert "api.example.com" in squid_text
+    assert "github.com" in squid_text
     assert "api.example.com" in filter_text
     assert "github.com" in filter_text
     services = json.loads((network_dir / "services.json").read_text(encoding="utf-8"))

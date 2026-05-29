@@ -18,24 +18,56 @@ class NetworkError(RuntimeError):
 
 InstanceKind = Literal["sandbox", "run"]
 DEFAULT_PROXY_PORT = 8888
-DEFAULT_PROXY_IMAGE = "tinyproxy:latest"
+DEFAULT_PROXY_IMAGE = "agent-sandbox/squid-proxy:latest"
 DEFAULT_SERVICE_IMAGE = "alpine/socat:latest"
 DEFAULT_NO_PROXY = "localhost,127.0.0.1"
 _TINYPROXY_TEMPLATE = Path(__file__).resolve().parent.parent / "containers" / "tinyproxy.conf.tmpl"
-_CONTAINER_PROXY_CONFIG = "/etc/tinyproxy/tinyproxy.conf"
-_CONTAINER_PROXY_FILTER = "/etc/tinyproxy/filter"
+_CONTAINER_TINYPROXY_FILTER = "/etc/tinyproxy/filter"
+_CONTAINER_SQUID_CONFIG = "/etc/squid/squid.conf"
+_HTTP_MODES = {"allowlist", "open", "none"}
+_PRIVATE_IPV4_CIDRS = (
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+)
+_PRIVATE_IPV6_CIDRS = (
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+)
+
+
+@dataclass(frozen=True)
+class HttpPolicy:
+    """Normalized HTTP(S) proxy policy for one sandbox/run."""
+
+    mode: Literal["allowlist", "open", "none"] = "allowlist"
+    deny_private: bool = True
+    proxy_image: str = DEFAULT_PROXY_IMAGE
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable policy summary."""
+
+        return {"mode": self.mode, "deny_private": self.deny_private, "proxy_image": self.proxy_image}
 
 
 @dataclass(frozen=True)
 class ProxyPlan:
-    """Planned per-instance Tinyproxy sidecar and rendered config paths."""
+    """Planned per-instance Squid proxy sidecar and rendered config paths."""
 
     kind: InstanceKind
     identifier: str
     network: str
     container_name: str
     config_path: Path
-    filter_path: Path
+    filter_path: Path | None
+    policy: HttpPolicy
     port: int = DEFAULT_PROXY_PORT
     image: str = DEFAULT_PROXY_IMAGE
 
@@ -52,21 +84,20 @@ class ProxyPlan:
         return f"http://{self.endpoint}:{self.port}"
 
     def container_plan(self) -> DockerRunPlan:
-        """Return the Docker plan for running the Tinyproxy sidecar."""
+        """Return the Docker plan for running the Squid proxy sidecar."""
 
+        mounts = (DockerBindMount(self.config_path, _CONTAINER_SQUID_CONFIG, True),)
         return DockerRunPlan(
             name=self.container_name,
             image=self.image,
             network=self.network,
-            mounts=(
-                DockerBindMount(self.config_path, _CONTAINER_PROXY_CONFIG, True),
-                DockerBindMount(self.filter_path, _CONTAINER_PROXY_FILTER, True),
-            ),
-            command=("tinyproxy", "-d", "-c", _CONTAINER_PROXY_CONFIG),
+            mounts=mounts,
+            command=("squid", "-N", "-f", _CONTAINER_SQUID_CONFIG),
             labels={
                 "org.agent-sandbox.kind": self.kind,
                 "org.agent-sandbox.id": self.identifier,
                 "org.agent-sandbox.role": "proxy",
+                "org.agent-sandbox.proxy-engine": "squid",
             },
         )
 
@@ -139,19 +170,24 @@ class NetworkResources:
     network_name: str
     network_dir: Path
     allowlist: list[str]
-    proxy: ProxyPlan
+    http_policy: HttpPolicy
+    proxy: ProxyPlan | None
     services: list[ServicePlan] = field(default_factory=list)
 
     def audit_details(self) -> dict[str, Any]:
         """Return high-level, non-secret details for lifecycle audit events."""
 
-        return {
+        details: dict[str, Any] = {
             "network": self.network_name,
+            "http_policy": self.http_policy.as_dict(),
             "http_allowlist": list(self.allowlist),
-            "proxy_config": self.proxy.config_path,
-            "proxy_filter": self.proxy.filter_path,
             "services": [service.as_dict() for service in self.services],
         }
+        if self.proxy is not None:
+            details["proxy_config"] = self.proxy.config_path
+            if self.proxy.filter_path is not None:
+                details["proxy_filter"] = self.proxy.filter_path
+        return details
 
 
 def effective_http_allowlist(config: Mapping[str, Any]) -> list[str]:
@@ -175,7 +211,7 @@ def effective_http_allowlist(config: Mapping[str, Any]) -> list[str]:
 def render_tinyproxy_config(
     allowlist: Sequence[str],
     *,
-    filter_path: str = _CONTAINER_PROXY_FILTER,
+    filter_path: str = _CONTAINER_TINYPROXY_FILTER,
     port: int = DEFAULT_PROXY_PORT,
     listen: str = "0.0.0.0",
 ) -> str:
@@ -208,13 +244,98 @@ def render_tinyproxy_filter(allowlist: Sequence[str]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def proxy_environment(proxy: ProxyPlan, *, no_proxy: str = DEFAULT_NO_PROXY) -> dict[str, str]:
-    """Return proxy environment variables for the main container."""
+def http_policy_from_config(config: Mapping[str, Any]) -> HttpPolicy:
+    """Return normalized HTTP(S) policy from an effective config mapping."""
 
+    network = config.get("network", {})
+    if network is None:
+        network = {}
+    if not isinstance(network, Mapping):
+        raise NetworkError("network: must be a mapping")
+    http = network.get("http", {})
+    if http is None:
+        http = {}
+    if not isinstance(http, Mapping):
+        raise NetworkError("network.http: must be a mapping")
+
+    mode = http.get("mode", "allowlist")
+    if mode not in _HTTP_MODES:
+        allowed = ", ".join(sorted(_HTTP_MODES))
+        raise NetworkError(f"network.http.mode: must be one of {allowed}")
+    deny_private = http.get("deny_private", True)
+    if not isinstance(deny_private, bool):
+        raise NetworkError("network.http.deny_private: must be a boolean")
+    proxy_image = http.get("proxy_image", DEFAULT_PROXY_IMAGE)
+    if not isinstance(proxy_image, str) or not proxy_image:
+        raise NetworkError("network.http.proxy_image: must be a non-empty string")
+    return HttpPolicy(mode=mode, deny_private=deny_private, proxy_image=proxy_image)
+
+
+def render_squid_config(
+    allowlist: Sequence[str],
+    *,
+    policy: HttpPolicy | Mapping[str, Any] | None = None,
+    port: int = DEFAULT_PROXY_PORT,
+) -> str | None:
+    """Render deterministic Squid policy for allowlist/open/none HTTP modes.
+
+    Squid is used for AS-1 because it can apply destination CIDR ACLs after DNS
+    resolution. ``none`` mode returns ``None`` to signal that no proxy sidecar or
+    proxy environment should be planned.
+    """
+
+    _validate_port(port, "proxy port")
+    http_policy = _coerce_http_policy(policy)
+    if http_policy.mode == "none":
+        return None
+
+    normalized = _normalized_allowlist(allowlist)
+    lines = [
+        "# Generated by agent-sandbox; do not edit.",
+        f"# HTTP policy mode: {http_policy.mode}",
+        f"# deny_private: {str(http_policy.deny_private).lower()}",
+        f"http_port {port}",
+        "visible_hostname agent-sandbox-proxy",
+        "access_log stdio:/dev/stdout",
+        "cache_log /dev/stderr",
+        "pid_filename /tmp/squid.pid",
+        "cache deny all",
+        "acl SSL_ports port 443",
+        "acl Safe_ports port 80",
+        "acl Safe_ports port 443",
+        "http_access deny !Safe_ports",
+        "http_access deny CONNECT !SSL_ports",
+    ]
+    if http_policy.deny_private:
+        lines.extend(_squid_private_deny_lines())
+    if http_policy.mode == "allowlist":
+        if normalized:
+            lines.append("acl allowed_domains dstdomain " + " ".join(_squid_domain_acl_entries(normalized)))
+            lines.append("http_access allow allowed_domains")
+        lines.append("http_access deny all")
+    elif http_policy.mode == "open":
+        lines.append("http_access allow all")
+        lines.append("http_access deny all")
+    return "\n".join(lines) + "\n"
+
+
+def proxy_environment(proxy: ProxyPlan | None, *, no_proxy: str = DEFAULT_NO_PROXY) -> dict[str, str]:
+    """Return proxy environment variables for the main container.
+
+    HTTP mode ``none`` has no proxy sidecar and therefore contributes no proxy
+    variables. Lowercase variants are included for tools that only honor those
+    names.
+    """
+
+    if proxy is None:
+        return {}
     return {
         "HTTP_PROXY": proxy.url,
         "HTTPS_PROXY": proxy.url,
         "NO_PROXY": no_proxy,
+        "http_proxy": proxy.url,
+        "https_proxy": proxy.url,
+        "no_proxy": no_proxy,
     }
 
 
@@ -230,14 +351,19 @@ def plan_network_resources(
     network = network_name(kind, identifier)
     network_dir = Path(data_dir) / "network"
     allowlist = effective_http_allowlist(config)
-    proxy = ProxyPlan(
-        kind=kind,
-        identifier=identifier,
-        network=network,
-        container_name=container_name(kind, identifier, role="proxy"),
-        config_path=network_dir / "tinyproxy.conf",
-        filter_path=network_dir / "tinyproxy.filter",
-    )
+    http_policy = http_policy_from_config(config)
+    proxy = None
+    if http_policy.mode != "none":
+        proxy = ProxyPlan(
+            kind=kind,
+            identifier=identifier,
+            network=network,
+            container_name=container_name(kind, identifier, role="proxy"),
+            config_path=network_dir / "squid.conf",
+            filter_path=network_dir / "tinyproxy.filter",
+            policy=http_policy,
+            image=http_policy.proxy_image,
+        )
     services = service_plans_from_config(config, kind=kind, identifier=identifier)
     return NetworkResources(
         kind=kind,
@@ -245,20 +371,40 @@ def plan_network_resources(
         network_name=network,
         network_dir=network_dir,
         allowlist=allowlist,
+        http_policy=http_policy,
         proxy=proxy,
         services=services,
     )
 
 
 def write_network_artifacts(resources: NetworkResources) -> None:
-    """Write proxy allowlist/config and service-plan artifacts to state."""
+    """Write proxy policy/config and service-plan artifacts to state."""
 
     resources.network_dir.mkdir(parents=True, exist_ok=True)
-    resources.proxy.config_path.write_text(
-        render_tinyproxy_config(resources.allowlist, filter_path=_CONTAINER_PROXY_FILTER, port=resources.proxy.port),
+    proxy_config = None if resources.proxy is None else render_squid_config(
+        resources.allowlist,
+        policy=resources.http_policy,
+        port=resources.proxy.port,
+    )
+    if resources.proxy is not None and proxy_config is not None:
+        resources.proxy.config_path.write_text(proxy_config, encoding="utf-8")
+        # Compatibility artifact for older MVP diagnostics/tests. Runtime uses
+        # Squid, but the file still summarizes the effective allowlist.
+        if resources.proxy.filter_path is not None:
+            resources.proxy.filter_path.write_text(render_tinyproxy_filter(resources.allowlist), encoding="utf-8")
+        (resources.network_dir / "tinyproxy.conf").write_text(
+            render_tinyproxy_config(resources.allowlist, filter_path=_CONTAINER_TINYPROXY_FILTER, port=resources.proxy.port),
+            encoding="utf-8",
+        )
+    (resources.network_dir / "http-policy.json").write_text(
+        json.dumps(
+            {**resources.http_policy.as_dict(), "allowlist": resources.allowlist, "proxy_config": str(resources.proxy.config_path) if resources.proxy else None},
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
         encoding="utf-8",
     )
-    resources.proxy.filter_path.write_text(render_tinyproxy_filter(resources.allowlist), encoding="utf-8")
     (resources.network_dir / "allowlist.json").write_text(
         json.dumps(resources.allowlist, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -299,8 +445,9 @@ def start_network_resources(resources: NetworkResources, *, docker_client: Docke
 
     client = docker_client or DockerClient()
     client.network_create(resources.network_name)
-    client.create_container(resources.proxy.container_plan())
-    client.start_container(resources.proxy.container_name)
+    if resources.proxy is not None:
+        client.create_container(resources.proxy.container_plan())
+        client.start_container(resources.proxy.container_name)
     for service in resources.services:
         client.create_container(service.container_plan())
         client.start_container(service.container_name)
@@ -312,8 +459,37 @@ def stop_network_resources(resources: NetworkResources, *, docker_client: Docker
     client = docker_client or DockerClient()
     for service in resources.services:
         client.remove_container(service.container_name, force=True)
-    client.remove_container(resources.proxy.container_name, force=True)
+    if resources.proxy is not None:
+        client.remove_container(resources.proxy.container_name, force=True)
     client.network_remove(resources.network_name)
+
+
+def _coerce_http_policy(policy: HttpPolicy | Mapping[str, Any] | None) -> HttpPolicy:
+    if policy is None:
+        return HttpPolicy()
+    if isinstance(policy, HttpPolicy):
+        return policy
+    return http_policy_from_config({"network": {"http": dict(policy)}})
+
+
+def _squid_private_deny_lines() -> list[str]:
+    lines = ["# Deny private, loopback, link-local, multicast, and reserved destinations."]
+    for cidr in _PRIVATE_IPV4_CIDRS:
+        lines.append(f"acl private_dst dst {cidr}")
+    for cidr in _PRIVATE_IPV6_CIDRS:
+        lines.append(f"acl private6_dst dst {cidr}")
+    lines.extend(["http_access deny private_dst", "http_access deny private6_dst"])
+    return lines
+
+
+def _squid_domain_acl_entries(allowlist: Sequence[str]) -> list[str]:
+    entries: list[str] = []
+    for domain in allowlist:
+        normalized = domain.strip().lower().lstrip(".")
+        for entry in (normalized, f".{normalized}"):
+            if entry not in entries:
+                entries.append(entry)
+    return entries
 
 
 def _service_plan_from_mapping(

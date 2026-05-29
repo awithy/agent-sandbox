@@ -679,7 +679,7 @@ Current MVP refs: `docs/mvp-design.md`, `docs/mvp-specs.md`, `README.md`
 
 ---
 
-## Task 17: Proxy engine and policy rendering for public HTTP(S) with private CIDR denial
+## Task 17: Proxy engine and policy rendering for public HTTP(S) with private CIDR denial - DONE
 
 ### Goals
 - Replace or augment Tinyproxy with a proxy policy renderer that can deny private/local CIDRs.
