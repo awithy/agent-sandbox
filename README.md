@@ -169,3 +169,7 @@ Useful design references:
 
 - [`docs/mvp-design.md`](docs/mvp-design.md)
 - [`docs/mvp-specs.md`](docs/mvp-specs.md)
+
+## License
+
+MIT. See [`LICENSE`](LICENSE).
