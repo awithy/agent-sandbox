@@ -23,12 +23,17 @@ class FakeDocker:
         self.calls: list[list[str]] = []
         self.existing: set[str] = set()
         self.running: set[str] = set()
+        self.created_plans = []
 
-    def network_create(self, name: str):
-        self.calls.append(["network_create", name])
+    def network_create(self, name: str, *, internal: bool = False):
+        self.calls.append(["network_create", name, str(internal)])
+
+    def network_connect(self, network: str, container: str, *, aliases=()):
+        self.calls.append(["network_connect", network, container, ",".join(aliases)])
 
     def create_container(self, plan):
         self.calls.append(["create_container", plan.name])
+        self.created_plans.append(plan)
         self.existing.add(plan.name)
 
     def start_container(self, name: str):
@@ -83,15 +88,20 @@ def test_interactive_start_orchestration_order_and_main_container_plan(tmp_path:
     assert start_named_sandbox("dev", state_paths=paths, docker_client=docker) == 0
 
     main = container_name("sandbox", "dev")
-    assert docker.calls[:7] == [
-        ["network_create", "agent-sandbox-sandbox-dev"],
+    assert docker.calls[:9] == [
+        ["network_create", "agent-sandbox-sandbox-dev-internal", "True"],
+        ["network_create", "agent-sandbox-sandbox-dev-egress", "False"],
         ["create_container", "agent-sandbox-sandbox-dev-proxy"],
+        ["network_connect", "agent-sandbox-sandbox-dev-egress", "agent-sandbox-sandbox-dev-proxy", ""],
         ["start_container", "agent-sandbox-sandbox-dev-proxy"],
         ["container_exists", main],
         ["create_container", main],
         ["container_running", main],
         ["start_container", main],
     ]
+    main_plan = next(plan for plan in docker.created_plans if plan.name == main)
+    assert main_plan.network == "agent-sandbox-sandbox-dev-internal"
+    assert "HTTP_PROXY" in main_plan.env
     events = [event["action"] for event in list_events(paths.named_sandbox("dev"))]
     assert "sandbox.start" in events
 

@@ -257,13 +257,19 @@ def create_container_plan(
     env: Mapping[str, str] | None = None,
     command: Sequence[str] = (),
     user: str = DEFAULT_CONTAINER_USER,
+    network: str | None = None,
 ) -> DockerRunPlan:
-    """Create a hardened main-container plan for a sandbox or run."""
+    """Create a hardened main-container plan for a sandbox or run.
+
+    ``network`` overrides the legacy single-network default. AS-1 callers pass
+    the per-instance internal network so the main container is never attached
+    to an egress-capable network.
+    """
 
     return DockerRunPlan(
         name=container_name(kind, identifier),
         image=image,
-        network=network_name(kind, identifier),
+        network=network or network_name(kind, identifier),
         mounts=tuple(mounts),
         env=dict(env or {}),
         command=tuple(command),

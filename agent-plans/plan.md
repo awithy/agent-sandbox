@@ -722,7 +722,7 @@ Current MVP refs: `docs/mvp-design.md`, `docs/mvp-specs.md`, `README.md`
 
 ---
 
-## Task 18: Dual-network resource planner for proxy and service sidecars
+## Task 18: Dual-network resource planner for proxy and service sidecars - DONE
 
 ### Goals
 - Plan the AS-1 topology: main container on internal network only; egress-capable sidecars dual-homed.

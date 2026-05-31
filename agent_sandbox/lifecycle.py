@@ -143,6 +143,7 @@ def _container_plan(instance: InstancePaths, config: dict[str, Any], command: Se
         mounts=mounts,
         env=env,
         command=command,
+        network=resources.internal_network_name,
     )
 
 

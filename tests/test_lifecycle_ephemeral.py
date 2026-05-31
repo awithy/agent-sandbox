@@ -19,8 +19,11 @@ class FakeDocker:
         self.fail_run = fail_run
         self.run_plans = []
 
-    def network_create(self, name: str):
-        self.calls.append(["network_create", name])
+    def network_create(self, name: str, *, internal: bool = False):
+        self.calls.append(["network_create", name, str(internal)])
+
+    def network_connect(self, network: str, container: str, *, aliases=()):
+        self.calls.append(["network_connect", network, container, ",".join(aliases)])
 
     def create_container(self, plan):
         self.calls.append(["create_container", plan.name])
@@ -78,16 +81,20 @@ def test_ephemeral_run_orchestrates_command_and_propagates_exit_code(tmp_path: P
     assert len(runs) == 1
     run_id = runs[0].name
     main = container_name("run", run_id)
-    assert docker.calls[:4] == [
-        ["network_create", f"agent-sandbox-run-{run_id}"],
+    assert docker.calls[:6] == [
+        ["network_create", f"agent-sandbox-run-{run_id}-internal", "True"],
+        ["network_create", f"agent-sandbox-run-{run_id}-egress", "False"],
         ["create_container", f"agent-sandbox-run-{run_id}-proxy"],
+        ["network_connect", f"agent-sandbox-run-{run_id}-egress", f"agent-sandbox-run-{run_id}-proxy", ""],
         ["start_container", f"agent-sandbox-run-{run_id}-proxy"],
         ["run_container_with_logging", main, "python", "-c", "raise SystemExit(17)"],
     ]
     assert ["remove_container", main, "True"] in docker.calls
     assert ["remove_container", f"agent-sandbox-run-{run_id}-proxy", "True"] in docker.calls
-    assert ["network_remove", f"agent-sandbox-run-{run_id}"] in docker.calls
+    assert ["network_remove", f"agent-sandbox-run-{run_id}-egress"] in docker.calls
+    assert ["network_remove", f"agent-sandbox-run-{run_id}-internal"] in docker.calls
     assert docker.run_plans[0].command == ("python", "-c", "raise SystemExit(17)")
+    assert docker.run_plans[0].network == f"agent-sandbox-run-{run_id}-internal"
     assert docker.run_plans[0].env["CI"] == "1"
 
     instance_log = paths.run(run_id).log_dir
@@ -117,7 +124,8 @@ def test_ephemeral_run_cleans_up_when_command_runner_fails(tmp_path: Path):
     run_id = next((paths.data_root / "runs").iterdir()).name
     main = container_name("run", run_id)
     assert ["remove_container", main, "True"] in docker.calls
-    assert ["network_remove", f"agent-sandbox-run-{run_id}"] in docker.calls
+    assert ["network_remove", f"agent-sandbox-run-{run_id}-egress"] in docker.calls
+    assert ["network_remove", f"agent-sandbox-run-{run_id}-internal"] in docker.calls
 
 
 def test_ephemeral_run_requires_command(tmp_path: Path):

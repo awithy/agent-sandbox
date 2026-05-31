@@ -9,7 +9,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from .docker import DockerBindMount, DockerClient, DockerRunPlan, container_name, network_name
+from .docker import (
+    DockerBindMount,
+    DockerClient,
+    DockerRunPlan,
+    container_name,
+    egress_network_name,
+    internal_network_name,
+    network_name,
+)
 
 
 class NetworkError(RuntimeError):
@@ -21,6 +29,7 @@ DEFAULT_PROXY_PORT = 8888
 DEFAULT_PROXY_IMAGE = "agent-sandbox/squid-proxy:latest"
 DEFAULT_SERVICE_IMAGE = "alpine/socat:latest"
 DEFAULT_NO_PROXY = "localhost,127.0.0.1"
+DEFAULT_PROXY_ALIAS = "proxy"
 _TINYPROXY_TEMPLATE = Path(__file__).resolve().parent.parent / "containers" / "tinyproxy.conf.tmpl"
 _CONTAINER_TINYPROXY_FILTER = "/etc/tinyproxy/filter"
 _CONTAINER_SQUID_CONFIG = "/etc/squid/squid.conf"
@@ -58,6 +67,19 @@ class HttpPolicy:
 
 
 @dataclass(frozen=True)
+class DockerNetworkAttachment:
+    """A secondary Docker network attachment planned for a sidecar."""
+
+    network: str
+    aliases: tuple[str, ...] = ()
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable representation."""
+
+        return {"network": self.network, "aliases": list(self.aliases)}
+
+
+@dataclass(frozen=True)
 class ProxyPlan:
     """Planned per-instance Squid proxy sidecar and rendered config paths."""
 
@@ -70,12 +92,14 @@ class ProxyPlan:
     policy: HttpPolicy
     port: int = DEFAULT_PROXY_PORT
     image: str = DEFAULT_PROXY_IMAGE
+    internal_alias: str = DEFAULT_PROXY_ALIAS
+    egress_attachment: DockerNetworkAttachment | None = None
 
     @property
     def endpoint(self) -> str:
-        """Return the DNS endpoint visible on the instance Docker network."""
+        """Return the stable DNS endpoint visible on the internal network."""
 
-        return self.container_name
+        return self.internal_alias
 
     @property
     def url(self) -> str:
@@ -91,6 +115,7 @@ class ProxyPlan:
             name=self.container_name,
             image=self.image,
             network=self.network,
+            network_aliases=(self.internal_alias,),
             mounts=mounts,
             command=("squid", "-N", "-f", _CONTAINER_SQUID_CONFIG),
             labels={
@@ -100,6 +125,18 @@ class ProxyPlan:
                 "org.agent-sandbox.proxy-engine": "squid",
             },
         )
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable representation for audit artifacts."""
+
+        return {
+            "network": self.network,
+            "container_name": self.container_name,
+            "endpoint": self.endpoint,
+            "port": self.port,
+            "image": self.image,
+            "egress_attachment": self.egress_attachment.as_dict() if self.egress_attachment else None,
+        }
 
 
 @dataclass(frozen=True)
@@ -116,6 +153,7 @@ class ServicePlan:
     sandbox_endpoint: str
     sandbox_port: int
     image: str = DEFAULT_SERVICE_IMAGE
+    egress_attachment: DockerNetworkAttachment | None = None
 
     def container_plan(self) -> DockerRunPlan:
         """Return the Docker plan for a narrow service forwarding sidecar.
@@ -158,6 +196,7 @@ class ServicePlan:
             "sandbox_endpoint": self.sandbox_endpoint,
             "sandbox_port": self.sandbox_port,
             "image": self.image,
+            "egress_attachment": self.egress_attachment.as_dict() if self.egress_attachment else None,
         }
 
 
@@ -167,20 +206,36 @@ class NetworkResources:
 
     kind: InstanceKind
     identifier: str
-    network_name: str
+    internal_network_name: str
+    egress_network_name: str | None
     network_dir: Path
     allowlist: list[str]
     http_policy: HttpPolicy
     proxy: ProxyPlan | None
     services: list[ServicePlan] = field(default_factory=list)
+    legacy_network_name: str | None = None
+
+    @property
+    def network_name(self) -> str:
+        """Return the main-container network name.
+
+        This compatibility property now points at the AS-1 internal network;
+        ``legacy_network_name`` carries the pre-AS-1 single-network name for
+        best-effort cleanup/migration.
+        """
+
+        return self.internal_network_name
 
     def audit_details(self) -> dict[str, Any]:
         """Return high-level, non-secret details for lifecycle audit events."""
 
         details: dict[str, Any] = {
-            "network": self.network_name,
+            "internal_network": self.internal_network_name,
+            "egress_network": self.egress_network_name,
+            "legacy_network": self.legacy_network_name,
             "http_policy": self.http_policy.as_dict(),
             "http_allowlist": list(self.allowlist),
+            "proxy": self.proxy.as_dict() if self.proxy else None,
             "services": [service.as_dict() for service in self.services],
         }
         if self.proxy is not None:
@@ -348,27 +403,45 @@ def plan_network_resources(
 ) -> NetworkResources:
     """Plan per-instance network, proxy, and service resources."""
 
-    network = network_name(kind, identifier)
+    internal_network = internal_network_name(kind, identifier)
+    legacy_network = network_name(kind, identifier)
     network_dir = Path(data_dir) / "network"
     allowlist = effective_http_allowlist(config)
     http_policy = http_policy_from_config(config)
+    needs_proxy = http_policy.mode != "none"
+    raw_services = config.get("services", []) or []
+    needs_services = (
+        any(isinstance(service, Mapping) and service.get("enabled", True) is not False for service in raw_services)
+        if isinstance(raw_services, list)
+        else False
+    )
+    egress_network = egress_network_name(kind, identifier) if needs_proxy or needs_services else None
     proxy = None
-    if http_policy.mode != "none":
+    if needs_proxy:
         proxy = ProxyPlan(
             kind=kind,
             identifier=identifier,
-            network=network,
+            network=internal_network,
             container_name=container_name(kind, identifier, role="proxy"),
             config_path=network_dir / "squid.conf",
             filter_path=network_dir / "tinyproxy.filter",
             policy=http_policy,
             image=http_policy.proxy_image,
+            egress_attachment=DockerNetworkAttachment(egress_network) if egress_network is not None else None,
         )
-    services = service_plans_from_config(config, kind=kind, identifier=identifier)
+    services = service_plans_from_config(
+        config,
+        kind=kind,
+        identifier=identifier,
+        internal_network=internal_network,
+        egress_network=egress_network,
+    )
     return NetworkResources(
         kind=kind,
         identifier=identifier,
-        network_name=network,
+        internal_network_name=internal_network,
+        egress_network_name=egress_network,
+        legacy_network_name=legacy_network,
         network_dir=network_dir,
         allowlist=allowlist,
         http_policy=http_policy,
@@ -405,6 +478,10 @@ def write_network_artifacts(resources: NetworkResources) -> None:
         + "\n",
         encoding="utf-8",
     )
+    (resources.network_dir / "topology.json").write_text(
+        json.dumps(_topology_summary(resources), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
     (resources.network_dir / "allowlist.json").write_text(
         json.dumps(resources.allowlist, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
@@ -415,11 +492,31 @@ def write_network_artifacts(resources: NetworkResources) -> None:
     )
 
 
+def _topology_summary(resources: NetworkResources) -> dict[str, Any]:
+    """Return deterministic topology details for audit artifacts."""
+
+    return {
+        "kind": resources.kind,
+        "identifier": resources.identifier,
+        "main": {"network": resources.internal_network_name},
+        "internal_network": {"name": resources.internal_network_name, "internal": True},
+        "egress_network": (
+            {"name": resources.egress_network_name, "internal": False} if resources.egress_network_name else None
+        ),
+        "legacy_network": resources.legacy_network_name,
+        "http_policy": resources.http_policy.as_dict(),
+        "proxy": resources.proxy.as_dict() if resources.proxy else None,
+        "services": [service.as_dict() for service in resources.services],
+    }
+
+
 def service_plans_from_config(
     config: Mapping[str, Any],
     *,
     kind: InstanceKind,
     identifier: str,
+    internal_network: str | None = None,
+    egress_network: str | None = None,
 ) -> list[ServicePlan]:
     """Return narrow forwarding plans for enabled non-HTTP service rules."""
 
@@ -429,39 +526,65 @@ def service_plans_from_config(
     if not isinstance(raw_services, list):
         raise NetworkError("services: must be a list")
 
-    network = network_name(kind, identifier)
+    primary_network = internal_network or internal_network_name(kind, identifier)
+    sidecar_egress_network = egress_network or egress_network_name(kind, identifier)
     plans: list[ServicePlan] = []
     for index, service in enumerate(raw_services):
         if not isinstance(service, Mapping):
             raise NetworkError(f"services[{index}]: must be a mapping")
         if service.get("enabled", True) is False:
             continue
-        plans.append(_service_plan_from_mapping(service, index=index, kind=kind, identifier=identifier, network=network))
+        plans.append(
+            _service_plan_from_mapping(
+                service,
+                index=index,
+                kind=kind,
+                identifier=identifier,
+                network=primary_network,
+                egress_network=sidecar_egress_network,
+            )
+        )
     return plans
 
 
 def start_network_resources(resources: NetworkResources, *, docker_client: DockerClient | None = None) -> None:
-    """Create the Docker network and start proxy/service sidecars."""
+    """Create Docker networks and start proxy/service sidecars."""
 
     client = docker_client or DockerClient()
-    client.network_create(resources.network_name)
+    client.network_create(resources.internal_network_name, internal=True)
+    if resources.egress_network_name is not None:
+        client.network_create(resources.egress_network_name)
     if resources.proxy is not None:
         client.create_container(resources.proxy.container_plan())
+        if resources.proxy.egress_attachment is not None:
+            client.network_connect(
+                resources.proxy.egress_attachment.network,
+                resources.proxy.container_name,
+                aliases=resources.proxy.egress_attachment.aliases,
+            )
         client.start_container(resources.proxy.container_name)
     for service in resources.services:
         client.create_container(service.container_plan())
+        if service.egress_attachment is not None:
+            client.network_connect(
+                service.egress_attachment.network,
+                service.container_name,
+                aliases=service.egress_attachment.aliases,
+            )
         client.start_container(service.container_name)
 
 
 def stop_network_resources(resources: NetworkResources, *, docker_client: DockerClient | None = None) -> None:
-    """Remove proxy/service sidecars and the owning Docker network."""
+    """Remove sidecars and the owning Docker networks."""
 
     client = docker_client or DockerClient()
     for service in resources.services:
         client.remove_container(service.container_name, force=True)
     if resources.proxy is not None:
         client.remove_container(resources.proxy.container_name, force=True)
-    client.network_remove(resources.network_name)
+    if resources.egress_network_name is not None:
+        client.network_remove(resources.egress_network_name)
+    client.network_remove(resources.internal_network_name)
 
 
 def _coerce_http_policy(policy: HttpPolicy | Mapping[str, Any] | None) -> HttpPolicy:
@@ -499,6 +622,7 @@ def _service_plan_from_mapping(
     kind: InstanceKind,
     identifier: str,
     network: str,
+    egress_network: str | None,
 ) -> ServicePlan:
     name = _required_string(service, "name", index)
     target_host = _required_string(service, "host", index, fallback_key="target_host")
@@ -519,6 +643,7 @@ def _service_plan_from_mapping(
         target_port=target_port,
         sandbox_endpoint=sandbox_endpoint,
         sandbox_port=sandbox_port,
+        egress_attachment=DockerNetworkAttachment(egress_network) if egress_network is not None else None,
     )
 
 

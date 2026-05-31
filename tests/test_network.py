@@ -7,7 +7,7 @@ import yaml
 
 from agent_sandbox.audit import list_events
 from agent_sandbox.config import resolve_named_sandbox_config
-from agent_sandbox.docker import DockerClient, network_name
+from agent_sandbox.docker import DockerClient, egress_network_name, internal_network_name, network_name
 from agent_sandbox.lifecycle import prepare_named_sandbox
 from agent_sandbox.network import (
     DEFAULT_PROXY_PORT,
@@ -18,6 +18,7 @@ from agent_sandbox.network import (
     render_tinyproxy_config,
     render_tinyproxy_filter,
     service_plans_from_config,
+    write_network_artifacts,
 )
 from agent_sandbox.state import StatePaths
 
@@ -56,15 +57,95 @@ def test_proxy_environment_points_to_per_instance_proxy_endpoint():
     env = proxy_environment(resources.proxy)
 
     assert env == {
-        "HTTP_PROXY": "http://agent-sandbox-sandbox-dev-proxy:8888",
-        "HTTPS_PROXY": "http://agent-sandbox-sandbox-dev-proxy:8888",
+        "HTTP_PROXY": "http://proxy:8888",
+        "HTTPS_PROXY": "http://proxy:8888",
         "NO_PROXY": "localhost,127.0.0.1",
-        "http_proxy": "http://agent-sandbox-sandbox-dev-proxy:8888",
-        "https_proxy": "http://agent-sandbox-sandbox-dev-proxy:8888",
+        "http_proxy": "http://proxy:8888",
+        "https_proxy": "http://proxy:8888",
         "no_proxy": "localhost,127.0.0.1",
     }
     assert resources.proxy is not None
-    assert resources.proxy.network == "agent-sandbox-sandbox-dev"
+    assert resources.proxy.network == "agent-sandbox-sandbox-dev-internal"
+    assert resources.proxy.egress_attachment is not None
+    assert resources.proxy.egress_attachment.network == "agent-sandbox-sandbox-dev-egress"
+
+
+def test_as1_topology_plans_internal_main_network_and_dual_homed_sidecars(tmp_path: Path):
+    resources = plan_network_resources(
+        kind="sandbox",
+        identifier="dev",
+        config={
+            "network": {"http": {"mode": "open"}},
+            "services": [
+                {
+                    "name": "dev-postgres",
+                    "host": "db.internal",
+                    "port": 5432,
+                    "sandbox_endpoint": "postgres",
+                    "sandbox_port": 5432,
+                }
+            ],
+        },
+        data_dir=tmp_path,
+    )
+
+    assert resources.internal_network_name == "agent-sandbox-sandbox-dev-internal"
+    assert resources.egress_network_name == "agent-sandbox-sandbox-dev-egress"
+    assert resources.network_name == resources.internal_network_name
+    assert resources.proxy is not None
+    proxy_plan = resources.proxy.container_plan()
+    assert proxy_plan.network == resources.internal_network_name
+    assert proxy_plan.network_aliases == ("proxy",)
+    assert resources.proxy.egress_attachment is not None
+    assert resources.proxy.egress_attachment.network == resources.egress_network_name
+    service = resources.services[0]
+    service_plan = service.container_plan()
+    assert service_plan.network == resources.internal_network_name
+    assert service_plan.network_aliases == ("postgres",)
+    assert service.egress_attachment is not None
+    assert service.egress_attachment.network == resources.egress_network_name
+
+
+def test_http_none_with_enabled_services_has_no_proxy_but_still_has_service_egress(tmp_path: Path):
+    resources = plan_network_resources(
+        kind="sandbox",
+        identifier="dev",
+        config={
+            "network": {"http": {"mode": "none"}},
+            "services": [
+                {
+                    "name": "ssh-bastion",
+                    "host": "bastion.internal",
+                    "port": 22,
+                    "sandbox_endpoint": "ssh-bastion",
+                    "sandbox_port": 2222,
+                }
+            ],
+        },
+        data_dir=tmp_path,
+    )
+
+    assert resources.proxy is None
+    assert resources.egress_network_name == "agent-sandbox-sandbox-dev-egress"
+    assert resources.services[0].egress_attachment is not None
+
+
+def test_network_artifacts_record_as1_topology(tmp_path: Path):
+    resources = plan_network_resources(
+        kind="sandbox",
+        identifier="dev",
+        config={"network": {"http": {"mode": "open"}}},
+        data_dir=tmp_path,
+    )
+
+    write_network_artifacts(resources)
+
+    topology = json.loads((tmp_path / "network" / "topology.json").read_text(encoding="utf-8"))
+    assert topology["main"] == {"network": "agent-sandbox-sandbox-dev-internal"}
+    assert topology["internal_network"] == {"name": "agent-sandbox-sandbox-dev-internal", "internal": True}
+    assert topology["egress_network"] == {"name": "agent-sandbox-sandbox-dev-egress", "internal": False}
+    assert topology["proxy"]["endpoint"] == "proxy"
+    assert topology["proxy"]["egress_attachment"]["network"] == "agent-sandbox-sandbox-dev-egress"
 
 
 def test_squid_allowlist_mode_renders_domains_and_private_cidr_denies():
@@ -138,14 +219,14 @@ def test_non_http_service_plans_include_only_enabled_services_and_are_narrow():
     assert len(plans) == 1
     plan = plans[0]
     assert plan.name == "dev-postgres"
-    assert plan.network == "agent-sandbox-sandbox-dev"
+    assert plan.network == "agent-sandbox-sandbox-dev-internal"
     assert plan.target_host == "db.internal"
     assert plan.target_port == 5432
     assert plan.sandbox_endpoint == "postgres"
     assert plan.sandbox_port == 5432
     args = plan.container_plan().create_args()
     assert "--network" in args
-    assert "agent-sandbox-sandbox-dev" in args
+    assert "agent-sandbox-sandbox-dev-internal" in args
     assert ["--network-alias", "postgres"] == args[args.index("--network-alias") : args.index("--network-alias") + 2]
     assert "tcp-listen:5432,fork,reuseaddr" in args
     assert "tcp-connect:db.internal:5432" in args
@@ -162,10 +243,12 @@ def test_each_sandbox_and_run_gets_separate_network_and_resource_names():
         data_dir=Path("/tmp/run"),
     )
 
-    assert dev.network_name == network_name("sandbox", "dev")
-    assert other.network_name == network_name("sandbox", "other")
-    assert run.network_name == network_name("run", "20260101T000000Z-abcdef")
-    assert len({dev.network_name, other.network_name, run.network_name}) == 3
+    assert dev.internal_network_name == internal_network_name("sandbox", "dev")
+    assert dev.egress_network_name == egress_network_name("sandbox", "dev")
+    assert dev.legacy_network_name == network_name("sandbox", "dev")
+    assert other.internal_network_name == internal_network_name("sandbox", "other")
+    assert run.internal_network_name == internal_network_name("run", "20260101T000000Z-abcdef")
+    assert len({dev.internal_network_name, other.internal_network_name, run.internal_network_name}) == 3
     assert dev.proxy is not None
     assert other.proxy is not None
     assert run.proxy is not None
@@ -213,7 +296,8 @@ def test_prepare_named_sandbox_writes_proxy_and_service_artifacts_and_audit_even
     assert "github.com" in filter_text
     services = json.loads((network_dir / "services.json").read_text(encoding="utf-8"))
     assert services[0]["name"] == "dev-postgres"
-    assert services[0]["network"] == "agent-sandbox-sandbox-dev"
+    assert services[0]["network"] == "agent-sandbox-sandbox-dev-internal"
+    assert services[0]["egress_attachment"]["network"] == "agent-sandbox-sandbox-dev-egress"
     events = list_events(instance)
     assert any(event["action"] == "network.prepare" for event in events)
 
@@ -222,12 +306,12 @@ def test_docker_network_create_and_remove_use_injected_executor():
     calls: list[list[str]] = []
     client = DockerClient(executor=lambda argv: calls.append(argv) or 0)
 
-    client.network_create("agent-sandbox-sandbox-dev")
-    client.network_remove("agent-sandbox-sandbox-dev")
+    client.network_create("agent-sandbox-sandbox-dev-internal", internal=True)
+    client.network_remove("agent-sandbox-sandbox-dev-internal")
 
     assert calls == [
-        ["docker", "network", "create", "--driver", "bridge", "agent-sandbox-sandbox-dev"],
-        ["docker", "network", "rm", "agent-sandbox-sandbox-dev"],
+        ["docker", "network", "create", "--driver", "bridge", "--internal", "agent-sandbox-sandbox-dev-internal"],
+        ["docker", "network", "rm", "agent-sandbox-sandbox-dev-internal"],
     ]
 
 
