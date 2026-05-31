@@ -1,0 +1,46 @@
+# Safe AS-1 sample: one writable workspace, public HTTP(S) through the
+# managed proxy, and private/local/LAN HTTP(S) destinations denied by default.
+#
+# Copy this directory or use it in place for manual testing. The main container
+# is attached only to an internal Docker network; do not expect arbitrary raw
+# TCP/UDP internet access from the sandbox. Add explicit services for narrow
+# non-HTTP destinations when needed.
+
+image: agent-sandbox/base:latest
+
+retention:
+  days: 7
+
+credentials:
+  # Keep this sample self-contained. Change to mode: copy and configure sources
+  # when you want pi credentials copied into retained sandbox/run state.
+  mode: none
+
+sessions:
+  persist: true
+  container_path: /home/agent/.pi/sessions
+
+network:
+  http:
+    # Explicit public HTTP(S) proxy mode. The proxy denies private, loopback,
+    # link-local, and local/LAN CIDRs after destination resolution.
+    mode: open
+    deny_private: true
+
+sandboxes:
+  web:
+    mounts:
+      - name: workspace
+        source: ./workspace
+        target: /workspace
+        mode: rw
+    env:
+      AGENT_SANDBOX_SAMPLE: internet-workspace
+
+runs:
+  web-check:
+    mounts:
+      - name: workspace
+        source: ./workspace
+        target: /workspace
+        mode: rw

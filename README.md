@@ -70,7 +70,7 @@ runs:
         mode: ro
 ```
 
-See [`examples/agent-sandbox.yaml`](examples/agent-sandbox.yaml) for a fuller safe example with profiles, mounts, credentials, sessions, and service rules.
+See [`examples/agent-sandbox.yaml`](examples/agent-sandbox.yaml) for a fuller safe example with profiles, mounts, credentials, sessions, and service rules. For AS-1 public-HTTP(S)-through-proxy manual testing, see [`examples/internet-workspace/`](examples/internet-workspace/).
 
 ## Lifecycle commands
 
@@ -149,7 +149,7 @@ Prune is conservative: it skips malformed/missing metadata and running named san
 
 Mounts must declare `source`, `target`, and `mode` (`ro` or `rw`). Relative sources resolve relative to the project `agent-sandbox.yaml`. The validator rejects missing paths, filesystem root, Docker socket mounts, and host home mounts unless explicitly opted in with `allow_home: true`.
 
-HTTP/HTTPS egress uses a per-sandbox/per-run Tinyproxy configuration generated from the effective `http_allowlist`. Non-HTTP services are explicit named TCP forwarding sidecars; no host networking is used.
+HTTP/HTTPS egress uses a per-sandbox/per-run proxy. `network.http.mode: allowlist` permits only configured domains; `network.http.mode: open` permits public HTTP(S) through the proxy while denying private/local destinations by default; `network.http.mode: none` disables the HTTP proxy. Arbitrary raw TCP/UDP internet egress from the main container is not supported. Non-HTTP services are explicit named TCP forwarding sidecars; no host networking is used.
 
 ## Development and tests
 

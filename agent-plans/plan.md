@@ -846,7 +846,7 @@ Current MVP refs: `docs/mvp-design.md`, `docs/mvp-specs.md`, `README.md`
 
 ---
 
-## Task 21: User-facing sample project for public HTTP(S), no LAN, workspace-only access
+## Task 21: User-facing sample project for public HTTP(S), no LAN, workspace-only access - DONE
 
 ### Goals
 - Provide a realistic sample project for manual testing of AS-1.
