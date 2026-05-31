@@ -933,6 +933,23 @@ Current MVP refs: `docs/mvp-design.md`, `docs/mvp-specs.md`, `README.md`
 
 ---
 
+## Task 23: Built-in public HTTP(S) profile - DONE
+
+### Goals
+- Resolve the AS-1 open decision about exposing open public HTTP(S) as a reusable built-in profile.
+- Let users opt into public HTTP(S) proxy mode without repeating the full `network.http` block.
+
+### Requirements
+- Add a bundled `public-http` profile that sets `network.http.mode: open` and keeps private/local destination denial enabled.
+- Keep the profile optional and never selected implicitly.
+- Document that `public-http` must not be combined with allowlist profiles or non-empty `http_allowlist` entries.
+
+### Acceptance criteria
+- Built-in profile loading includes `public-http`.
+- Selecting `public-http` normalizes the effective config to open public HTTP(S) with `deny_private: true`.
+- Package metadata includes the new profile file.
+- README and networking/configuration docs mention the profile and its compatibility constraint.
+
 ## AS-1 suggested delivery order
 
 1. Task 15: AS-1 network policy config model and validation

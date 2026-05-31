@@ -34,7 +34,7 @@ Do not use `open` to model arbitrary non-HTTP access; add explicit `services` ru
 
 Existing configs that only set `http_allowlist` continue to resolve as `network.http.mode: allowlist`. Existing named sandboxes should be recreated or restarted so fresh network artifacts are written with the AS-1 internal/egress topology. Cleanup paths also attempt best-effort removal of the older single-network resource name used before AS-1.
 
-If you intentionally want public HTTP(S), add `network.http.mode: open` explicitly. If you want no HTTP(S), add `network.http.mode: none` explicitly and remove any `http_allowlist` entries.
+If you intentionally want public HTTP(S), add `network.http.mode: open` explicitly or select the bundled `public-http` profile. If you want no HTTP(S), add `network.http.mode: none` explicitly and remove any `http_allowlist` entries. Do not combine `public-http` with allowlist profiles such as `github`, `openai`, `anthropic`, or `npm`.
 
 ## Proxy environment
 

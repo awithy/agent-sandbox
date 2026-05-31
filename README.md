@@ -79,7 +79,7 @@ Use `agent-sandbox rm dev --delete-state` only when you also want retained crede
 The main container is attached only to an internal Docker network. HTTP(S) access is through a per-instance proxy:
 
 - `network.http.mode: allowlist` permits only configured domains.
-- `network.http.mode: open` permits public HTTP(S) through the proxy while denying private/local destinations by default.
+- `network.http.mode: open` (or the bundled `public-http` profile) permits public HTTP(S) through the proxy while denying private/local destinations by default.
 - `network.http.mode: none` disables the HTTP proxy.
 
 Arbitrary raw TCP/UDP internet egress from the main container is not supported. Use explicit named service sidecars for narrow non-HTTP access.

@@ -1,0 +1,4 @@
+network:
+  http:
+    mode: open
+    deny_private: true

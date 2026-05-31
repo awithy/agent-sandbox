@@ -28,6 +28,7 @@ include = ["agent_sandbox*"]
   "profiles/github.yaml",
   "profiles/npm.yaml",
   "profiles/openai.yaml",
+  "profiles/public-http.yaml",
 ]
 
 [tool.pytest.ini_options]

@@ -40,7 +40,9 @@ Common keys:
 
 ## Profiles
 
-Bundled optional profiles are `openai`, `anthropic`, `npm`, and `github`. Profiles are never applied implicitly; select them per sandbox/run or with `agent-sandbox run --profile`.
+Bundled optional profiles are `openai`, `anthropic`, `npm`, `github`, and `public-http`. Profiles are never applied implicitly; select them per sandbox/run or with `agent-sandbox run --profile`.
+
+`public-http` sets `network.http.mode: open` with private/local destination denial enabled. Do not combine it with provider/package allowlist profiles or any non-empty `http_allowlist`; use direct `network.http.mode: open` config instead when you need to override details.
 
 Project-local profiles live under top-level `profiles`:
 
