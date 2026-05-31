@@ -575,16 +575,33 @@ def start_network_resources(resources: NetworkResources, *, docker_client: Docke
 
 
 def stop_network_resources(resources: NetworkResources, *, docker_client: DockerClient | None = None) -> None:
-    """Remove sidecars and the owning Docker networks."""
+    """Remove sidecars and the owning Docker networks.
+
+    Cleanup is intentionally best-effort so repeated ``stop``/``rm`` calls and
+    partial startup failures remain safe. Modern AS-1 resources are removed
+    before the legacy single-network name used by pre-AS-1 releases.
+    """
 
     client = docker_client or DockerClient()
     for service in resources.services:
-        client.remove_container(service.container_name, force=True)
+        _best_effort_cleanup(client.remove_container, service.container_name, force=True)
     if resources.proxy is not None:
-        client.remove_container(resources.proxy.container_name, force=True)
+        _best_effort_cleanup(client.remove_container, resources.proxy.container_name, force=True)
     if resources.egress_network_name is not None:
-        client.network_remove(resources.egress_network_name)
-    client.network_remove(resources.internal_network_name)
+        _best_effort_cleanup(client.network_remove, resources.egress_network_name)
+    _best_effort_cleanup(client.network_remove, resources.internal_network_name)
+    if resources.legacy_network_name is not None:
+        _best_effort_cleanup(client.network_remove, resources.legacy_network_name)
+
+
+def _best_effort_cleanup(function, *args, **kwargs) -> None:
+    try:
+        function(*args, **kwargs)
+    except Exception:
+        # Docker remove operations are used for idempotent cleanup. Missing
+        # resources or partially-created instances should not prevent later
+        # cleanup steps from running.
+        return
 
 
 def _coerce_http_policy(policy: HttpPolicy | Mapping[str, Any] | None) -> HttpPolicy:

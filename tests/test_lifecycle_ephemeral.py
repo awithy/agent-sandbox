@@ -13,14 +13,18 @@ from agent_sandbox.state import StatePaths
 
 
 class FakeDocker:
-    def __init__(self, *, exit_code: int = 0, fail_run: bool = False) -> None:
+    def __init__(self, *, exit_code: int = 0, fail_run: bool = False, fail_first_network_create: bool = False) -> None:
         self.calls: list[list[str]] = []
         self.exit_code = exit_code
         self.fail_run = fail_run
+        self.fail_first_network_create = fail_first_network_create
         self.run_plans = []
 
     def network_create(self, name: str, *, internal: bool = False):
         self.calls.append(["network_create", name, str(internal)])
+        if self.fail_first_network_create:
+            self.fail_first_network_create = False
+            raise RuntimeError(f"failed to create {name}")
 
     def network_connect(self, network: str, container: str, *, aliases=()):
         self.calls.append(["network_connect", network, container, ",".join(aliases)])
@@ -93,6 +97,9 @@ def test_ephemeral_run_orchestrates_command_and_propagates_exit_code(tmp_path: P
     assert ["remove_container", f"agent-sandbox-run-{run_id}-proxy", "True"] in docker.calls
     assert ["network_remove", f"agent-sandbox-run-{run_id}-egress"] in docker.calls
     assert ["network_remove", f"agent-sandbox-run-{run_id}-internal"] in docker.calls
+    assert ["network_remove", f"agent-sandbox-run-{run_id}"] in docker.calls
+    assert docker.calls.index(["network_remove", f"agent-sandbox-run-{run_id}-egress"]) < docker.calls.index(["network_remove", f"agent-sandbox-run-{run_id}-internal"])
+    assert docker.calls.index(["network_remove", f"agent-sandbox-run-{run_id}-internal"]) < docker.calls.index(["network_remove", f"agent-sandbox-run-{run_id}"])
     assert docker.run_plans[0].command == ("python", "-c", "raise SystemExit(17)")
     assert docker.run_plans[0].network == f"agent-sandbox-run-{run_id}-internal"
     assert docker.run_plans[0].env["CI"] == "1"
@@ -126,6 +133,29 @@ def test_ephemeral_run_cleans_up_when_command_runner_fails(tmp_path: Path):
     assert ["remove_container", main, "True"] in docker.calls
     assert ["network_remove", f"agent-sandbox-run-{run_id}-egress"] in docker.calls
     assert ["network_remove", f"agent-sandbox-run-{run_id}-internal"] in docker.calls
+    assert ["network_remove", f"agent-sandbox-run-{run_id}"] in docker.calls
+
+
+def test_ephemeral_network_start_failure_is_audited_and_cleaned_up(tmp_path: Path):
+    project = write_yaml(tmp_path / "agent-sandbox.yaml", {"credentials": {"mode": "none"}})
+    paths = StatePaths.for_home(tmp_path / "home")
+    docker = FakeDocker(fail_first_network_create=True)
+
+    with pytest.raises(RuntimeError, match="failed to create"):
+        run_ephemeral(
+            None,
+            profiles=[],
+            command=["true"],
+            state_paths=paths,
+            docker_client=docker,
+            host_config_path=tmp_path / "missing.yaml",
+            project_config_path=project,
+        )
+
+    run_id = next((paths.data_root / "runs").iterdir()).name
+    events = list_events(paths.run(run_id))
+    assert any(event["action"] == "run.start" and event["status"] == "failed" for event in events)
+    assert ["network_remove", f"agent-sandbox-run-{run_id}"] in docker.calls
 
 
 def test_ephemeral_run_requires_command(tmp_path: Path):

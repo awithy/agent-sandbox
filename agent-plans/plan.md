@@ -762,7 +762,7 @@ Current MVP refs: `docs/mvp-design.md`, `docs/mvp-specs.md`, `README.md`
 
 ---
 
-## Task 19: Lifecycle orchestration for AS-1 topology and cleanup
+## Task 19: Lifecycle orchestration for AS-1 topology and cleanup - DONE
 
 ### Goals
 - Start and stop runtime resources in the correct AS-1 order.

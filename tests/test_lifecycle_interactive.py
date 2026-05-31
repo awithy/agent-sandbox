@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 import yaml
 
 from agent_sandbox.audit import list_events
@@ -61,6 +62,22 @@ class FakeDocker:
         return name in self.running
 
 
+class FailingNetworkDocker(FakeDocker):
+    def __init__(self, *, fail_on: str) -> None:
+        super().__init__()
+        self.fail_on = fail_on
+
+    def network_create(self, name: str, *, internal: bool = False):
+        super().network_create(name, internal=internal)
+        if name == self.fail_on:
+            raise RuntimeError(f"failed to create {name}")
+
+    def network_remove(self, name: str):
+        super().network_remove(name)
+        if name == self.fail_on:
+            raise RuntimeError(f"failed to remove {name}")
+
+
 def write_yaml(path: Path, data: dict) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
@@ -104,6 +121,85 @@ def test_interactive_start_orchestration_order_and_main_container_plan(tmp_path:
     assert "HTTP_PROXY" in main_plan.env
     events = [event["action"] for event in list_events(paths.named_sandbox("dev"))]
     assert "sandbox.start" in events
+
+
+def test_interactive_start_orchestrates_service_sidecars_before_main(tmp_path: Path):
+    project = write_yaml(
+        tmp_path / "agent-sandbox.yaml",
+        {
+            "credentials": {"mode": "none"},
+            "sandboxes": {
+                "dev": {
+                    "services": [
+                        {
+                            "name": "dev-postgres",
+                            "host": "db.internal",
+                            "port": 5432,
+                            "sandbox_endpoint": "postgres",
+                            "sandbox_port": 5432,
+                        }
+                    ]
+                }
+            },
+        },
+    )
+    paths = StatePaths.for_home(tmp_path / "home")
+    prepare_named_sandbox("dev", state_paths=paths, host_config_path=tmp_path / "missing.yaml", project_config_path=project)
+    docker = FakeDocker()
+
+    start_named_sandbox("dev", state_paths=paths, docker_client=docker)
+
+    main = container_name("sandbox", "dev")
+    assert docker.calls[:12] == [
+        ["network_create", "agent-sandbox-sandbox-dev-internal", "True"],
+        ["network_create", "agent-sandbox-sandbox-dev-egress", "False"],
+        ["create_container", "agent-sandbox-sandbox-dev-proxy"],
+        ["network_connect", "agent-sandbox-sandbox-dev-egress", "agent-sandbox-sandbox-dev-proxy", ""],
+        ["start_container", "agent-sandbox-sandbox-dev-proxy"],
+        ["create_container", "agent-sandbox-sandbox-dev-svc-dev-postgres"],
+        ["network_connect", "agent-sandbox-sandbox-dev-egress", "agent-sandbox-sandbox-dev-svc-dev-postgres", ""],
+        ["start_container", "agent-sandbox-sandbox-dev-svc-dev-postgres"],
+        ["container_exists", main],
+        ["create_container", main],
+        ["container_running", main],
+        ["start_container", main],
+    ]
+
+
+def test_start_failure_emits_failed_audit_event(tmp_path: Path):
+    project = write_yaml(
+        tmp_path / "agent-sandbox.yaml",
+        {"credentials": {"mode": "none"}, "sandboxes": {"dev": {}}},
+    )
+    paths = StatePaths.for_home(tmp_path / "home")
+    instance = prepare_named_sandbox("dev", state_paths=paths, host_config_path=tmp_path / "missing.yaml", project_config_path=project)
+    docker = FailingNetworkDocker(fail_on="agent-sandbox-sandbox-dev-internal")
+
+    with pytest.raises(RuntimeError, match="failed to create"):
+        start_named_sandbox("dev", state_paths=paths, docker_client=docker)
+
+    failed = [event for event in list_events(instance) if event["action"] == "sandbox.start" and event["status"] == "failed"]
+    assert failed
+    assert failed[-1]["details"] == {"error_type": "RuntimeError", "name": "dev"}
+
+
+def test_stop_and_rm_attempt_legacy_network_cleanup_best_effort(tmp_path: Path):
+    project = write_yaml(
+        tmp_path / "agent-sandbox.yaml",
+        {"credentials": {"mode": "none"}, "sandboxes": {"dev": {}}},
+    )
+    paths = StatePaths.for_home(tmp_path / "home")
+    prepare_named_sandbox("dev", state_paths=paths, host_config_path=tmp_path / "missing.yaml", project_config_path=project)
+    stop_docker = FailingNetworkDocker(fail_on="agent-sandbox-sandbox-dev")
+    rm_docker = FailingNetworkDocker(fail_on="agent-sandbox-sandbox-dev")
+
+    stop_named_sandbox("dev", state_paths=paths, docker_client=stop_docker)
+    remove_named_sandbox("dev", state_paths=paths, docker_client=rm_docker)
+
+    assert ["network_remove", "agent-sandbox-sandbox-dev-egress"] in stop_docker.calls
+    assert ["network_remove", "agent-sandbox-sandbox-dev-internal"] in stop_docker.calls
+    assert stop_docker.calls[-1] == ["network_remove", "agent-sandbox-sandbox-dev"]
+    assert rm_docker.calls[-1] == ["network_remove", "agent-sandbox-sandbox-dev"]
 
 
 def test_attach_stop_and_rm_preserve_state_by_default(tmp_path: Path):

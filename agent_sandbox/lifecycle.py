@@ -174,12 +174,21 @@ def start_named_sandbox(
     )
     client = docker_client or DockerClient()
     append_event(instance, action="sandbox.start", status="starting", details={"name": name})
-    start_network_resources(resources, docker_client=client)
-    plan = _main_container_plan(instance, config)
-    if not client.container_exists(plan.name):
-        client.create_container(plan)
-    if not client.container_running(plan.name):
-        client.start_container(plan.name)
+    try:
+        start_network_resources(resources, docker_client=client)
+        plan = _main_container_plan(instance, config)
+        if not client.container_exists(plan.name):
+            client.create_container(plan)
+        if not client.container_running(plan.name):
+            client.start_container(plan.name)
+    except Exception as exc:
+        append_event(
+            instance,
+            action="sandbox.start",
+            status="failed",
+            details={"name": name, "error_type": type(exc).__name__},
+        )
+        raise
     append_event(instance, action="sandbox.start", details={"name": name, "container": plan.name})
     return 0
 
