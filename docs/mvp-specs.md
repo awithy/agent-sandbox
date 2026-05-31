@@ -1,5 +1,7 @@
 # agent-sandbox MVP Specifications
 
+> **Historical planning document:** this file records the original MVP specifications. Current product documentation lives in [`design.md`](design.md), [`configuration.md`](configuration.md), [`networking.md`](networking.md), [`security.md`](security.md), [`lifecycle.md`](lifecycle.md), and [`development.md`](development.md).
+
 ## 1. Purpose
 
 `agent-sandbox` provides isolated local environments for running the pi coding agent. The MVP focuses on practical isolation, controlled network access, reproducible sandbox configuration, and auditable execution history for both interactive and automated pi workflows.

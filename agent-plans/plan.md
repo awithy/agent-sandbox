@@ -883,7 +883,7 @@ Current MVP refs: `docs/mvp-design.md`, `docs/mvp-specs.md`, `README.md`
 
 ---
 
-## Task 22: Refactor MVP docs into longer-lived product documentation
+## Task 22: Refactor MVP docs into longer-lived product documentation - DONE
 
 ### Goals
 - Move beyond MVP planning docs toward maintainable product/developer docs.

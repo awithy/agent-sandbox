@@ -1,5 +1,7 @@
 # agent-sandbox MVP Design
 
+> **Historical planning document:** this file records the original MVP design. Current product documentation lives in [`design.md`](design.md), [`configuration.md`](configuration.md), [`networking.md`](networking.md), [`security.md`](security.md), [`lifecycle.md`](lifecycle.md), and [`development.md`](development.md).
+
 ## 1. Overview
 
 `agent-sandbox` is a host-side CLI that creates and manages isolated Docker-based environments for running the pi coding agent. The MVP targets a single Unix user running rootless Docker and supports both long-lived interactive sandboxes and one-off ephemeral runs.
