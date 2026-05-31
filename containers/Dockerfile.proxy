@@ -12,4 +12,4 @@ RUN apt-get update \
 
 USER agent
 EXPOSE 8888
-ENTRYPOINT ["squid", "-N", "-f", "/etc/squid/squid.conf"]
+CMD ["squid", "-N", "-f", "/etc/squid/squid.conf"]

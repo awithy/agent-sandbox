@@ -808,7 +808,7 @@ Current MVP refs: `docs/mvp-design.md`, `docs/mvp-specs.md`, `README.md`
 
 ---
 
-## Task 20: Opt-in Docker integration tests for enforced egress
+## Task 20: Opt-in Docker integration tests for enforced egress - DONE
 
 ### Goals
 - Validate AS-1 against a real Docker daemon without making unit tests depend on Docker.
